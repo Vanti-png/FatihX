@@ -103,7 +103,7 @@ jobs:
         run: bash paket/linux-deneme.sh
       - name: GIF penceresi
         continue-on-error: true
-        run: timeout 60 xvfb-run -a /usr/lib/fatihx/fatihx-gif https://klipy.com/gifs/talking-tom-tiktok-sticker auto "$RUNNER_TEMP/web"
+        run: bash paket/gif-deneme.sh
       - name: Pardus 23 ile aynı tabanda kurulum
         run: |
           docker run --rm -v "$PWD/dist:/d" debian:12 sh -c 'apt-get update -q >/dev/null && apt-get install -qy /d/*.deb >/dev/null && ! ldd /usr/lib/fatihx/fatihx-gif | grep "not found"'
