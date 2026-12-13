@@ -317,7 +317,7 @@ impl Keyboard {
 
 #[derive(Clone, Copy, Default)]
 struct Device { pressure: Option<(usize, f32, f32)>, eraser: bool }
-struct Input { c: Rc<RustConnection>, root: Window, ids: Vec<Window>, devices: HashMap<u16, Device>, keys: Keyboard, hot: [Option<u8>; 3], raise: bool, pressure_name: Atom, held: Option<Button>, task: Window, iconic: bool, state: Atom }
+struct Input { c: Rc<RustConnection>, root: Window, ids: Vec<Window>, devices: HashMap<u16, Device>, keys: Keyboard, hot: [Option<u8>; 3], raise: bool, pressure_name: Atom, held: Option<Button>, task: Window, iconic: bool, state: Atom, close: Atom }
 fn fixed(v: i32) -> f32 { v as f32 / 65536. }
 impl Input {
     /// Ctrl+F9, F10 ve F11; klavye düzeni değişince tuş numaraları da değişebilir.
@@ -407,7 +407,8 @@ impl Input {
             }
             X::FocusIn(e) if e.event == self.task => if std::mem::take(&mut self.iconic) { out.push(Event::ShowBar); },
             X::UnmapNotify(e) if e.window == self.task => {}
-            X::ClientMessage(e) if e.window == self.task => out.push(Event::Quit),
+            // Simge durumu isteğimizin kopyası da kök pencereden buraya düşer; yalnızca kapatma isteği dikkate alınır.
+            X::ClientMessage(e) if e.window == self.task => if e.format == 32 && e.data.as_data32()[0] == self.close { out.push(Event::Quit); },
             X::MapNotify(e) if e.window == self.task => {}
             X::MapNotify(e) => self.raise |= !e.override_redirect && !self.ids.contains(&e.window),
             X::ConfigureNotify(e) => self.raise |= !e.override_redirect && !self.ids.contains(&e.window) && e.window != self.root,
@@ -465,7 +466,7 @@ fn start() -> Res<()> {
     let screen = c.setup().roots[number].clone();
     let host = Desktop::new(c.clone(), &screen)?;
     let task = host.task;
-    let mut input = Input { c: c.clone(), root: screen.root, ids: host.wins.iter().map(|w| w.id).collect(), devices: HashMap::new(), keys: Keyboard::load(&c), hot: [None; 3], raise: false, pressure_name: atom(&c, "Abs Pressure")?, held: None, task, iconic: false, state: atom(&c, "WM_STATE")? };
+    let mut input = Input { c: c.clone(), root: screen.root, ids: host.wins.iter().map(|w| w.id).collect(), devices: HashMap::new(), keys: Keyboard::load(&c), hot: [None; 3], raise: false, pressure_name: atom(&c, "Abs Pressure")?, held: None, task, iconic: false, state: atom(&c, "WM_STATE")?, close: atom(&c, "WM_DELETE_WINDOW")? };
     input.grab()?;
     let (wake, mut ring) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
