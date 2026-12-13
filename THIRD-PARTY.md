@@ -1,7 +1,7 @@
 # Üçüncü taraf bileşenler
 
-- **Electron** (MIT). Chromium bileşenlerinin lisansları dağıtımdaki `LICENSES.chromium.html` dosyasındadır. https://github.com/electron/electron
-- **Lucide** ikonları (ISC; bir kısmı Feather, MIT), `src/ui/icons.js` içinde. https://lucide.dev
+- **Rust kitaplıkları** (tiny-skia, resvg, image, arboard, x11rb, windows-sys, wry, tao ve bağımlılıkları; MIT, Apache-2.0, BSD, MPL-2.0 ve benzeri). Tam liste ve lisans metinleri her sürümle birlikte `LISANSLAR.html` dosyasında dağıtılır; tam sürümler `Cargo.lock` içindedir.
+- **Lucide** ikonları (ISC; bir kısmı Feather, MIT), `assets/icons.tsv` içinde. https://lucide.dev
 
 ```
 ISC License
@@ -49,4 +49,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-Emojiler dosya olarak dağıtılmaz; işletim sisteminin emoji yazı tipiyle gösterilir. `src/stickers` içindeki hareketli sticker'lar ve uygulama ikonu bu projeye özgüdür ve GPLv3 ile lisanslıdır.
+Emojiler dosya olarak dağıtılmaz; işletim sisteminin emoji yazı tipiyle gösterilir. `assets/stickers` içindeki hareketli sticker'lar ve uygulama ikonu bu projeye özgüdür ve GPLv3 ile lisanslıdır.

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FatihX
+GenericName=Ekran kalemi
+Comment=Ekranın üstüne çiz; GIF, sticker ve şekil ekle
+Exec=fatihx
+Icon=fatihx
+Terminal=false
+Categories=Education;Graphics;
+Keywords=tahta;kalem;çizim;akıllı tahta;whiteboard;
+StartupNotify=false

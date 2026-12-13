@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<html lang="tr"><meta charset="utf-8"><title>FatihX: üçüncü taraf lisansları</title>
+<h1>Üçüncü taraf lisansları</h1>
+{{#each licenses}}
+<h2>{{name}}</h2>
+<ul>{{#each used_by}}<li>{{crate.name}} {{crate.version}}</li>{{/each}}</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</html>

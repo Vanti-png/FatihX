@@ -1,0 +1,3 @@
+# Windows'ta ek çalışma zamanı kurulumu gerekmesin.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

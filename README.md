@@ -1,14 +1,34 @@
 # FatihX
 
-Akıllı tahtalar ve bilgisayarlar için modern, özgür bir ekran kalemi. Açık olan her şeyin (PDF, sunum, video, tarayıcı) üstüne çizer; GIF, sticker ve görsel ekler.
+Akıllı tahtalar ve bilgisayarlar için modern, özgür bir ekran kalemi. Açık olan her şeyin (PDF, sunum, video, tarayıcı) üstüne çizer; GIF, sticker ve görsel ekler. Windows ve Linux'ta (Pardus) çalışır.
 
 ![FatihX ile kareli tahtada çizim, şekiller ve sticker'lar](docs/ekran.png)
+
+## İndir
+
+[Releases](https://github.com/Vanti-png/FatihX/releases/latest) sayfasından bilgisayarına uyanı seç:
+
+| Dosya | Kimin için |
+| --- | --- |
+| `FatihX-Kurulum` | Windows 10 ve 11 |
+| `FatihX-Portable` | Windows 10 ve 11, kurmadan çalıştırmak isteyenler |
+| `FatihX-EskiBilgisayar-32bit` | Windows 7 ve 8, 32 bit Windows 10. GIF arama penceresi yoktur; gerisi aynıdır |
+| `fatihx_..._amd64.deb` | Pardus, Debian, Ubuntu, Linux Mint |
+| `fatihx-...-linux-x86_64` | Diğer Linux dağıtımları, tek dosya |
+
+Pardus'ta kurmak için dosyaya çift tıkla ya da:
+
+```sh
+sudo apt install ./fatihx_*_amd64.deb
+```
+
+Ekran kartı hızlandırması ve tarayıcı motoru gerektirmez; çizimi işlemci yapar. Electron ile yazılmış 1.x sürümü kuruluysa önce onu kaldır. Ayarların ve eklediğin görseller korunur.
 
 ## Özellikler
 
 - **Kalemler:** kalem, basınca veya hıza duyarlı fırça, fosforlu, kendiliğinden kaybolan lazer. 24 hazır renk ve özel renk.
-- **Sticker ve GIF:** 18 özgün hareketli sticker, 161 emoji, kendi GIF / PNG / JPG / WebP / SVG dosyaların. Dosyadan, panodan, bağlantıdan veya sürükleyip bırakarak eklenir; taşınır, büyütülür, döndürülür.
-- **GIF arama:** Klipy, Giphy ve Tenor uygulamanın içinde açılır; GIF'e tıklayınca ekrana eklenir.
+- **Sticker ve GIF:** 18 özgün hareketli sticker, 161 emoji, kendi GIF / PNG / JPG / WebP / SVG dosyaların. Dosyadan, panodan, bağlantıdan veya (Windows'ta) sürükleyip bırakarak eklenir; taşınır, büyütülür, döndürülür.
+- **GIF arama:** Klipy, Giphy ve Tenor uygulamanın içinde açılır; GIF'e tıklayınca ekrana eklenir. Windows'ta Edge WebView2, Linux'ta `libwebkit2gtk-4.1-0` kullanır.
 - **Şekiller:** 18 şekil; oklar, çokgenler, prizma, silindir, koni, koordinat düzlemi, sayı doğrusu.
 - **Silgi:** sürterek silme veya nesneyi tümüyle silme. 100 adıma kadar geri alma.
 - **Tahta:** beyaz, krem, siyah, yeşil, kareli, çizgili, noktalı ve nota zeminleri; çoklu sayfa.
@@ -40,18 +60,22 @@ Akıllı tahtalar ve bilgisayarlar için modern, özgür bir ekran kalemi. Açı
 
 Bir araca ikinci kez basınca ayarları açılır.
 
-## Kaynaktan çalıştırma
+## Linux notları
 
-Windows 10/11 ve Node.js 22 veya üstü gerekir.
+- En iyi sonuç X11 oturumunda alınır. Wayland oturumunda `Ctrl+F9` gibi her yerde çalışan kısayollar yalnızca FatihX öndeyken çalışır ve ekran görüntüsü için `gnome-screenshot`, `grim` veya `spectacle` gerekir.
+- Pencere birleştirmesi (compositing) kapalı masaüstlerinde `xcompmgr` kendiliğinden başlatılır.
+- Gizlenen araç çubuğu, program yeniden açılınca geri gelir.
+
+## Kaynaktan derleme
+
+Yalnızca [Rust](https://rustup.rs) gerekir.
 
 ```sh
-npm install
-npm start        # çalıştır
-npm test         # testler
-npm run dist     # dist/ içine kurulum ve taşınabilir exe üretir
+cargo run --release --features gif   # çalıştır
+cargo test                           # testler
 ```
 
-İkonlar ve sticker'lar `npm run assets` ile yeniden üretilir.
+Linux'ta GIF penceresi ayrı bir programdır ve `libwebkit2gtk-4.1-dev` ister: `cargo build --release --features gif --bin fatihx-gif`. Kurulum dosyalarını [GitHub Actions](.github/workflows/build.yml) üretir.
 
 ## Lisans
 

@@ -6,37 +6,124 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  CARGO_TERM_COLOR: always
 jobs:
-  windows:
-    runs-on: windows-latest
+  lisanslar:
+    runs-on: ubuntu-latest
+    outputs:
+      surum: ${{ steps.surum.outputs.surum }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Etiket ile package.json sürümü aynı mı
+      - id: surum
+        run: echo "surum=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+      - name: Etiket ile Cargo.toml sürümü aynı mı
         if: github.ref_type == 'tag'
-        shell: bash
-        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
-      - run: npm ci
-      - run: npm test
-      - run: npm run dist
-      - name: Sağlama toplamları
-        shell: bash
-        run: cd dist && sha256sum *.exe > SHA256SUMS.txt
+        run: test "$GITHUB_REF_NAME" = "v${{ steps.surum.outputs.surum }}"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - run: cargo about generate --all-features about.hbs -o LISANSLAR.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lisanslar
+          path: LISANSLAR.html
+
+  windows:
+    needs: lisanslar
+    runs-on: windows-latest
+    env:
+      SURUM: ${{ needs.lisanslar.outputs.surum }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lisanslar
+          path: dist
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -- --include-ignored
+      - run: cargo build --locked --release --features gif --bin fatihx --target x86_64-pc-windows-msvc
+      # 32 bit ve Windows 7'den başlayan eski bilgisayarlar. Bu hedefin standart kitaplığı hazır gelmez, birlikte derlenir.
+      - name: Eski bilgisayar sürümü
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          cargo +nightly build --locked --release --bin fatihx --target i686-win7-windows-msvc -Z build-std=std,panic_abort
+      - name: Kurulum ve taşınabilir dosyalar
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DSurum=$env:SURUM" paket\windows.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target\x86_64-pc-windows-msvc\release\fatihx.exe "dist\FatihX-Portable-$env:SURUM.exe"
+          Copy-Item target\i686-win7-windows-msvc\release\fatihx.exe "dist\FatihX-EskiBilgisayar-32bit-$env:SURUM.exe"
+      - name: Açılıyor mu
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem dist\FatihX-Portable*, dist\FatihX-Eski*) {
+            $env:FATIHX_DATA = "$env:RUNNER_TEMP\$($f.BaseName)"
+            $p = Start-Process $f.FullName -PassThru
+            Start-Sleep 5; $p.Refresh()
+            if ($p.HasExited) { throw "$($f.Name) kapandı: $($p.ExitCode)" }
+            "$($f.Name): $([int]($f.Length / 1KB)) KB, $([int]($p.PrivateMemorySize64 / 1MB)) MB bellek"
+            Stop-Process $p
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: FatihX-Windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  linux:
+    needs: lisanslar
+    # Pardus 23 ile uyumlu kalması için yeni bir sürüme geçirilmez.
+    runs-on: ubuntu-22.04
+    env:
+      SURUM: ${{ needs.lisanslar.outputs.surum }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lisanslar
+          path: dist
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev musl-tools fonts-noto-core fonts-noto-color-emoji \
+            xvfb openbox xcompmgr xdotool imagemagick x11-utils x11-xserver-utils x11-xkb-utils xterm xdg-user-dirs
+          rustup target add x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --bin fatihx -- --include-ignored
+      - run: cargo build --locked --release --bin fatihx --target x86_64-unknown-linux-musl
+      - run: cargo build --locked --release --bin fatihx-gif --features gif
+      - run: sh paket/deb.sh "$SURUM"
+      - run: |
+          cp target/x86_64-unknown-linux-musl/release/fatihx "dist/fatihx-$SURUM-linux-x86_64"
+          ls -l dist
+          sudo apt-get install -y ./dist/*.deb
+      - name: Sanal ekranda deneme
+        run: bash paket/linux-deneme.sh
+      - name: GIF penceresi
+        continue-on-error: true
+        run: timeout 60 xvfb-run -a /usr/lib/fatihx/fatihx-gif https://klipy.com/gifs/talking-tom-tiktok-sticker auto "$RUNNER_TEMP/web"
+      - name: Pardus 23 ile aynı tabanda kurulum
+        run: |
+          docker run --rm -v "$PWD/dist:/d" debian:12 sh -c 'apt-get update -q >/dev/null && apt-get install -qy /d/*.deb >/dev/null && ! ldd /usr/lib/fatihx/fatihx-gif | grep "not found"'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deneme
+          path: deneme/*.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FatihX-Linux
           path: |
-            dist/*.exe
-            dist/SHA256SUMS.txt
+            dist/*.deb
+            dist/fatihx-*
           if-no-files-found: error
 
   # v1.2.3 gibi bir etiket gönderilince dosyaları Releases sayfasına koyar.
   release:
     if: github.ref_type == 'tag'
-    needs: windows
+    needs: [lisanslar, windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -46,9 +133,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: FatihX-Windows
           path: dist
+          pattern: '{FatihX-*,lisanslar}'
+          merge-multiple: true
       - run: |
+          (cd dist && sha256sum * > SHA256SUMS.txt)
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "FatihX ${GITHUB_REF_NAME#v}" --generate-notes
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
