@@ -353,7 +353,7 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mu
                         ui.fill(rect(t[0] + 14., t[1] + 10., 48., 28.), 0., [255; 3]);
                         ui.fill([t[0], t[3] - 6., t[2], t[3]], 0., [0x17, 0x30, 0x5c]);
                     } else {
-                        let ts = ui.ts.pre_translate(t[0], t[1]).pre_scale(0.4, 0.4).pre_translate(0., if bg == "music" { -60. } else { 0. });
+                        let ts = ui.ts.pre_translate(t[0], t[1]).pre_scale(0.4, 0.4).pre_translate(0., if matches!(bg, "music" | "lined") { -60. } else { 0. });
                         draw_background(&mut ui.pm.as_mut(), ts, bg, 260., 250.);
                     }
                 });

@@ -130,17 +130,19 @@ pub fn draw_background(pm: &mut PixmapMut, ts: Transform, bg: &str, w: f32, h: f
     };
     rect(0., 0., w, h, *c);
     let steps = |from: f32, step: f32, end: f32| (0..).map(move |i| from + step * i as f32).take_while(move |v| *v < end);
+    // Küçültülmüş önizlemede de çizgiler en az bir piksel kalır.
+    let t = (1. / ts.sx).max(1.);
     match bg {
         "grid" => {
-            for x in steps(40., 40., w) { rect(x, 0., x + 1., h, [0xbc, 0xd5, 0xea]); }
-            for y in steps(40., 40., h) { rect(0., y, w, y + 1., [0xbc, 0xd5, 0xea]); }
+            for x in steps(40., 40., w) { rect(x, 0., x + t, h, [0xbc, 0xd5, 0xea]); }
+            for y in steps(40., 40., h) { rect(0., y, w, y + t, [0xbc, 0xd5, 0xea]); }
         }
         "lined" => {
-            for y in steps(90., 54., h) { rect(0., y, w, y + 1., [0xa9, 0xc8, 0xe3]); }
-            rect(110., 0., 111., h, [0xee, 0x8f, 0x8f]);
+            for y in steps(90., 54., h) { rect(0., y, w, y + t, [0xa9, 0xc8, 0xe3]); }
+            rect(110., 0., 110. + t, h, [0xee, 0x8f, 0x8f]);
         }
-        "dots" => for x in steps(36., 36., w) { for y in steps(36., 36., h) { rect(x - 1., y - 1., x + 1.5, y + 1.5, [0x9d, 0xb0, 0xb8]); } },
-        "music" => for y in steps(90., 170., h - 72.) { for i in 0..5 { let y = y + i as f32 * 18.; rect(40., y, w - 40., y + 1., [0x4d, 0x5a, 0x60]); } },
+        "dots" => for x in steps(36., 36., w) { for y in steps(36., 36., h) { rect(x - 1., y - 1., x + 1.5 * t, y + 1.5 * t, [0x9d, 0xb0, 0xb8]); } },
+        "music" => for y in steps(90., 170., h - 72.) { for i in 0..5 { let y = y + i as f32 * 18.; rect(40., y, w - 40., y + t, [0x4d, 0x5a, 0x60]); } },
         _ => {}
     }
 }

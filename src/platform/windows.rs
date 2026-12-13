@@ -186,7 +186,9 @@ fn tray(h: HWND, action: NOTIFY_ICON_MESSAGE) {
         // 1 numaralı kaynak build.rs ile eklenen program simgesidir.
         d.hIcon = LoadImageW(GetModuleHandleW(null()), 1 as PCWSTR, IMAGE_ICON, size, size, LR_SHARED);
         if d.hIcon.is_null() { d.hIcon = LoadIconW(null_mut(), IDI_APPLICATION); }
-        for (to, c) in d.szTip.iter_mut().zip("FatihX".encode_utf16()) { *to = c; }
+        let mut tip = [0u16; 128];
+        for (to, c) in tip.iter_mut().zip("FatihX".encode_utf16()) { *to = c; }
+        d.szTip = tip;
         Shell_NotifyIconW(action, &d);
     }
 }
