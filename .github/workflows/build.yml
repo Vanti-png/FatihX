@@ -15,10 +15,40 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Etiket ile package.json sürümü aynı mı
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
       - run: npm ci
       - run: npm test
       - run: npm run dist
+      - name: Sağlama toplamları
+        shell: bash
+        run: cd dist && sha256sum *.exe > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: FatihX-Windows
-          path: dist/*.exe
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  # v1.2.3 gibi bir etiket gönderilince dosyaları Releases sayfasına koyar.
+  release:
+    if: github.ref_type == 'tag'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FatihX-Windows
+          path: dist
+      - run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "FatihX ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
