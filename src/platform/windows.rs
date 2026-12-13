@@ -11,6 +11,8 @@ use windows_sys::{core::*, Win32::{
 }};
 
 const CLASS: PCWSTR = w!("FatihXPencere");
+/// Çubuk gizliyken görev çubuğunda duran, hep simge durumundaki pencere.
+const TASK_CLASS: PCWSTR = w!("FatihXGorev");
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW: u32 = WM_APP + 2;
 /// Windows 7'de parmakla uzun basmayı bekletmeyi ve dalga efektini kapatır.
@@ -42,8 +44,8 @@ fn late() -> &'static Late {
 
 // ---- Pencere iletileri ----------------------------------------------------
 
-struct Shared { queue: Vec<Event>, hwnds: [HWND; 6], cursors: [Cursor; 6], inside: Option<Win>, high: u16, taskbar: u32 }
-thread_local! { static SHARED: RefCell<Shared> = const { RefCell::new(Shared { queue: vec![], hwnds: [null_mut(); 6], cursors: [Cursor::Arrow; 6], inside: None, high: 0, taskbar: 0 }) }; }
+struct Shared { queue: Vec<Event>, hwnds: [HWND; 6], cursors: [Cursor; 6], inside: Option<Win>, held: Option<Button>, high: u16, taskbar: u32 }
+thread_local! { static SHARED: RefCell<Shared> = const { RefCell::new(Shared { queue: vec![], hwnds: [null_mut(); 6], cursors: [Cursor::Arrow; 6], inside: None, held: None, high: 0, taskbar: 0 }) }; }
 fn shared<T>(f: impl FnOnce(&mut Shared) -> T) -> T { SHARED.with(|s| f(&mut s.borrow_mut())) }
 fn push(e: Event) { shared(|s| s.queue.push(e)); }
 fn win_of(h: HWND) -> Option<Win> { shared(|s| s.hwnds.iter().position(|x| *x == h && !h.is_null()).map(|i| WINS[i])) }
@@ -61,7 +63,13 @@ fn pointer_event(h: HWND, win: Win, msg: u32, w: WPARAM) -> bool {
     let id = w as u16 as u32;
     let mut info: POINTER_INFO = unsafe { zeroed() };
     let Some(get) = late().info else { return false };
-    if unsafe { get(id, &mut info) } == 0 { return msg == WM_POINTERUP; }
+    let known = unsafe { get(id, &mut info) } != 0;
+    if msg == WM_POINTERCAPTURECHANGED || (!known && msg == WM_POINTERUP) {
+        // İşaretçi elden alındı: hareket bitirilir ama ekran dışında bittiği için hiçbir şeye tıklanmış sayılmaz.
+        push(Event::Pointer(Pointer { win, id, phase: Phase::Up, at: [-9999.; 2], screen: [-9999.; 2], touch: true, pressure: None, shift: false }));
+        return true;
+    }
+    if !known { return false; }
     let is_pen = info.pointerType == PT_PEN;
     if !is_pen && info.pointerType != PT_TOUCH { return false; }
     let (mut pressure, mut button) = (None, Button::Left);
@@ -111,18 +119,23 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_MOUSELEAVE => { shared(|s| if s.inside == Some(win) { s.inside = None; }); push(Event::Leave(win)); }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             SetCapture(h);
-            mouse_event(h, win, Phase::Down(match msg { WM_LBUTTONDOWN => Button::Left, WM_RBUTTONDOWN => Button::Right, _ => Button::Middle }), l);
+            // Sürüklerken basılan ikinci tuş, ilkinin hareketini etkilemez.
+            let button = match msg { WM_LBUTTONDOWN => Button::Left, WM_RBUTTONDOWN => Button::Right, _ => Button::Middle };
+            if shared(|s| s.held.is_none().then(|| s.held = Some(button))).is_some() { mouse_event(h, win, Phase::Down(button), l); }
         }
-        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => { mouse_event(h, win, Phase::Up, l); if w & 0x13 == 0 { ReleaseCapture(); } }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            let button = match msg { WM_LBUTTONUP => Button::Left, WM_RBUTTONUP => Button::Right, _ => Button::Middle };
+            if shared(|s| s.held.take_if(|b| *b == button)).is_some() { mouse_event(h, win, Phase::Up, l); }
+            if w & 0x13 == 0 { ReleaseCapture(); }
+        }
         // Yakalama başkasına geçtiyse yarım kalan hareket bitirilir.
-        WM_CAPTURECHANGED => {
+        WM_CAPTURECHANGED => if shared(|s| s.held.take()).is_some() {
             let mut p = zeroed();
             GetCursorPos(&mut p);
             ScreenToClient(h, &mut p);
             mouse_event(h, win, Phase::Up, (p.x as u16 as isize) | ((p.y as u16 as isize) << 16));
         }
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            let msg = if msg == WM_POINTERCAPTURECHANGED { WM_POINTERUP } else { msg };
             if !pointer_event(h, win, msg, w) { return DefWindowProcW(h, msg, w, l); }
         }
         WM_TABLET_QUERYSYSTEMGESTURESTATUS => return 0x0009_0219,
@@ -177,15 +190,27 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
     0
 }
 
+unsafe extern "system" fn task_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        // Düğmeye tıklanınca pencere açılmaz, araç çubuğu geri gelir.
+        WM_QUERYOPEN => { push(Event::ShowBar); 0 }
+        WM_SYSCOMMAND if matches!(w as u32 & 0xfff0, SC_RESTORE | SC_MAXIMIZE) => { push(Event::ShowBar); 0 }
+        WM_CLOSE => { push(Event::Quit); 0 }
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+/// 1 numaralı kaynak build.rs ile eklenen program simgesidir.
+unsafe fn app_icon(size: i32) -> HICON {
+    let icon = LoadImageW(GetModuleHandleW(null()), 1 as PCWSTR, IMAGE_ICON, size, size, LR_SHARED);
+    if icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon }
+}
+
 fn tray(h: HWND, action: NOTIFY_ICON_MESSAGE) {
     unsafe {
         let mut d: NOTIFYICONDATAW = zeroed();
         d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         (d.hWnd, d.uID, d.uFlags, d.uCallbackMessage) = (h, 1, NIF_ICON | NIF_MESSAGE | NIF_TIP, WM_TRAY);
-        let size = GetSystemMetrics(SM_CXSMICON);
-        // 1 numaralı kaynak build.rs ile eklenen program simgesidir.
-        d.hIcon = LoadImageW(GetModuleHandleW(null()), 1 as PCWSTR, IMAGE_ICON, size, size, LR_SHARED);
-        if d.hIcon.is_null() { d.hIcon = LoadIconW(null_mut(), IDI_APPLICATION); }
+        d.hIcon = app_icon(GetSystemMetrics(SM_CXSMICON));
         let mut tip = [0u16; 128];
         for (to, c) in tip.iter_mut().zip("FatihX".encode_utf16()) { *to = c; }
         d.szTip = tip;
@@ -211,7 +236,7 @@ unsafe fn tray_menu(h: HWND) {
 
 /// Pencerenin ekrandaki görüntüsünü tutan bellek.
 struct Surface { hwnd: HWND, dc: HDC, bmp: HBITMAP, bits: *mut u8, area: Area, dirty: Vec<RECT>, full: bool }
-pub struct Desktop { wins: Vec<Surface>, before: HWND }
+pub struct Desktop { wins: Vec<Surface>, before: HWND, task: HWND }
 
 impl Surface {
     fn resize(&mut self, [_, _, w, h]: Area) {
@@ -220,7 +245,8 @@ impl Surface {
             info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w.max(1), biHeight: -h.max(1), biPlanes: 1, biBitCount: 32, ..zeroed() };
             let mut bits = null_mut();
             let bmp = CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bmp.is_null() { return; }
+            // Eski, küçük bellek yeni boyutla kullanılmasın; sonraki yerleştirmede yeniden denenir.
+            if bmp.is_null() { self.bits = null_mut(); return; }
             SelectObject(self.dc, bmp);
             if !self.bmp.is_null() { DeleteObject(self.bmp); }
             (self.bmp, self.bits, self.full) = (bmp, bits.cast(), true);
@@ -242,7 +268,10 @@ impl Desktop {
                 DragAcceptFiles(hwnd, 1);
                 wins.push(Surface { hwnd, dc: CreateCompatibleDC(null_mut()), bmp: null_mut(), bits: null_mut(), area: [0; 4], dirty: vec![], full: true });
             }
-            Desktop { wins, before: null_mut() }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(task_proc), hInstance: instance, lpszClassName: TASK_CLASS, hIcon: app_icon(GetSystemMetrics(SM_CXICON)), ..zeroed() });
+            let task = CreateWindowExW(WS_EX_APPWINDOW, TASK_CLASS, w!("FatihX"), WS_OVERLAPPED | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, 1, 1, null_mut(), null_mut(), instance, null());
+            SendMessageW(task, WM_SETICON, ICON_SMALL as WPARAM, app_icon(GetSystemMetrics(SM_CXSMICON)) as LPARAM);
+            Desktop { wins, before: null_mut(), task }
         }
     }
 }
@@ -254,9 +283,13 @@ impl Host for Desktop {
             if GetMonitorInfoW(m, &mut i) == 0 { return 1; }
             let area = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
             let (mut x, mut y) = (96, 96);
-            if !late().dpi.is_some_and(|f| f(m, 0, &mut x, &mut y) == 0) { let dc = GetDC(null_mut()); x = GetDeviceCaps(dc, LOGPIXELSX as i32) as u32; ReleaseDC(null_mut(), dc); }
+            if !late().dpi.is_some_and(|f| f(m, 0, &mut x, &mut y) == 0) {
+                let dc = GetDC(null_mut());
+                x = if dc.is_null() { 96 } else { GetDeviceCaps(dc, LOGPIXELSX as i32) as u32 };
+                if !dc.is_null() { ReleaseDC(null_mut(), dc); }
+            }
             let out = &mut *(out as *mut Vec<Screen>);
-            let s = Screen { area: area(i.rcMonitor), work: area(i.rcWork), scale: x as f32 / 96. };
+            let s = Screen { area: area(i.rcMonitor), work: area(i.rcWork), scale: (x as f32 / 96.).clamp(1., 5.) };
             if i.dwFlags & 1 != 0 { out.insert(0, s) } else { out.push(s) }
             1
         }
@@ -268,7 +301,7 @@ impl Host for Desktop {
         let s = &mut self.wins[win as usize];
         let old = std::mem::replace(&mut s.area, area);
         // Boyut değiştiyse yer ve görüntü `flush` içinde birlikte güncellenir, titreme olmaz.
-        if old[2..] != area[2..] { s.resize(area); } else if !s.full { unsafe { SetWindowPos(s.hwnd, null_mut(), area[0], area[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); } }
+        if old[2..] != area[2..] || s.bits.is_null() { s.resize(area); } else if !s.full { unsafe { SetWindowPos(s.hwnd, null_mut(), area[0], area[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); } }
     }
     fn show(&mut self, win: Win, on: bool) {
         unsafe { SetWindowPos(self.wins[win as usize].hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }); }
@@ -321,6 +354,7 @@ impl Host for Desktop {
             if on && win_of(GetForegroundWindow()).is_some() && IsWindow(self.before) != 0 { SetForegroundWindow(self.before); }
         }
     }
+    fn taskbar(&mut self, on: bool) { unsafe { ShowWindow(self.task, if on { SW_SHOWMINNOACTIVE } else { SW_HIDE }); } }
     fn focus(&mut self, win: Win) {
         unsafe {
             let now = GetForegroundWindow();
@@ -405,8 +439,8 @@ pub fn data_dir() -> PathBuf {
 }
 pub fn pictures_dir() -> PathBuf {
     let mut buf = [0u16; 260];
-    unsafe { SHGetFolderPathW(null_mut(), CSIDL_MYPICTURES as i32, null_mut(), 0, buf.as_mut_ptr()); }
-    from_wide(&buf).into()
+    let found = unsafe { SHGetFolderPathW(null_mut(), CSIDL_MYPICTURES as i32, null_mut(), 0, buf.as_mut_ptr()) } == 0 && buf[0] != 0;
+    if found { from_wide(&buf).into() } else { PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_else(|| ".".into())).join("Pictures") }
 }
 /// Dosya adlarında kullanılan yerel tarih ve saat.
 pub fn stamp() -> String {

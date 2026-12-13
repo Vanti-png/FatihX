@@ -11,6 +11,7 @@ pub fn object_ts(o: &Obj, base: Transform) -> Transform {
 }
 
 fn smooth_path(n: usize, at: impl Fn(usize) -> P) -> Option<Path> {
+    if n == 0 { return None; }
     let mut p = PathBuilder::with_capacity(n + 2, n * 2 + 2);
     p.move_to(at(0)[0], at(0)[1]);
     if n == 1 { p.line_to(at(0)[0] + 0.01, at(0)[1]); }
@@ -19,6 +20,16 @@ fn smooth_path(n: usize, at: impl Fn(usize) -> P) -> Option<Path> {
         p.quad_to(a[0], a[1], (a[0] + b[0]) / 2., (a[1] + b[1]) / 2.);
     }
     if n > 1 { p.line_to(at(n - 1)[0], at(n - 1)[1]); }
+    p.finish()
+}
+
+fn straight_path(pts: &[P], closed: bool) -> Option<Path> {
+    let first = pts.first()?;
+    let mut p = PathBuilder::new();
+    p.move_to(first[0], first[1]);
+    if pts.len() == 1 { p.line_to(first[0] + 0.01, first[1]); }
+    for q in &pts[1..] { p.line_to(q[0], q[1]); }
+    if closed { p.close(); }
     p.finish()
 }
 
@@ -66,12 +77,13 @@ pub fn draw_stroke(pm: &mut PixmapMut, ts: Transform, pen: Pen, color: Rgb, size
 }
 
 pub fn draw_shape(pm: &mut PixmapMut, ts: Transform, color: Rgb, size: f32, (kind, a, b, filled, dash): (&str, P, P, bool, bool)) {
+    if filled {
+        for area in shape_areas(kind, a, b, size) {
+            if let Some(p) = straight_path(&area, true) { pm.fill_path(&p, &paint(color, 0.28), FillRule::Winding, ts, None); }
+        }
+    }
     for line in shape_lines(kind, a, b, size) {
-        let mut p = PathBuilder::new();
-        for (i, q) in line.p.iter().enumerate() { if i == 0 { p.move_to(q[0], q[1]) } else { p.line_to(q[0], q[1]) } }
-        if line.closed { p.close(); }
-        let Some(p) = p.finish() else { continue };
-        if line.closed && filled { pm.fill_path(&p, &paint(color, 0.28), FillRule::Winding, ts, None); }
+        let Some(p) = straight_path(&line.p, line.closed) else { continue };
         let mut stroke = round_stroke(size);
         if dash || line.dash { stroke.dash = StrokeDash::new(vec![size * 2.5; 2], 0.); }
         pm.stroke_path(&p, &paint(color, 1.), &stroke, ts, None);
@@ -92,7 +104,8 @@ fn draw_local(g: &mut Gfx, pm: &mut PixmapMut, ts: Transform, o: &Obj) {
 }
 pub fn erase_line(pm: &mut PixmapMut, ts: Transform, size: f32, pts: &[P]) {
     let paint = Paint { blend_mode: BlendMode::DestinationOut, ..paint([0; 3], 1.) };
-    if let Some(p) = smooth_path(pts.len(), |i| pts[i]) { pm.stroke_path(&p, &paint, &round_stroke(size), ts, None); }
+    // Sürtme sırasında silinen yerle kayıttan çizilen aynı olsun diye noktalar düz birleşir.
+    if let Some(p) = straight_path(pts, false) { pm.stroke_path(&p, &paint, &round_stroke(size), ts, None); }
 }
 /// Görseller dışındaki bir nesneyi çizer.
 pub fn draw_object(g: &mut Gfx, pm: &mut PixmapMut, base: Transform, o: &Obj) {
@@ -106,7 +119,8 @@ pub fn draw_object(g: &mut Gfx, pm: &mut PixmapMut, base: Transform, o: &Obj) {
 /// Silgiden sonra nesnenin ekranda görünen hiçbir pikseli kalmadıysa true.
 pub fn is_erased(g: &mut Gfx, o: &Obj, w: f32, h: f32) -> bool {
     let b = o.world_box();
-    if b[0] < 0. || b[1] < 0. || b[2] > w || b[3] > h { return false; }
+    let b = [b[0].max(0.), b[1].max(0.), b[2].min(w), b[3].min(h)];
+    if b[0] >= b[2] || b[1] >= b[3] { return false; }
     let (x, y) = (b[0].floor() as i32, b[1].floor() as i32);
     let Some(mut pm) = Pixmap::new((b[2].ceil() as i32 - x).max(1) as u32, (b[3].ceil() as i32 - y).max(1) as u32) else { return false };
     draw_object(g, &mut pm.as_mut(), view(1., x, y), o);
@@ -173,5 +187,9 @@ mod tests {
         assert!(!is_erased(&mut g, &o, 1000., 1000.));
         o.er = vec![Erase { size: 260., pts: vec![[0., 100.], [440., 100.]] }];
         assert!(is_erased(&mut g, &o, 1000., 1000.));
+        o.t.x = -200.;
+        assert!(is_erased(&mut g, &o, 1000., 1000.), "kenardan taşan çizim");
+        o.er.clear();
+        assert!(!is_erased(&mut g, &o, 1000., 1000.));
     }
 }

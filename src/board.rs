@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ekranı kaplayan çizim katmanı: sayfalar, araçlar, seçim, yazı, perde ve spot.
-use crate::{app::App, edit::*, geometry::*, gfx::*, media::Media, panels::tool_cursor, platform::*, render::*, state::*, ui::{rect, DARK, LIGHT}};
+use crate::{app::App, edit::*, geometry::*, gfx::*, media::{self, Media}, panels::tool_cursor, platform::*, render::*, state::*, ui::{rect, DARK, LIGHT}};
 use std::{collections::HashSet, rc::Rc, time::{Duration, Instant}};
 use tiny_skia::*;
 
@@ -10,11 +10,14 @@ impl Page { pub fn new(bg: &'static str) -> Page { Page { bg, objects: vec![], u
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Grab { Move, Scale, Rotate }
+/// Şeklin başlandığı andaki ayarları; çizerken panelden değişse de yarım şekil bozulmaz.
+#[derive(Clone, Copy)]
+pub struct ShapeLook { kind: &'static str, color: Rgb, size: f32, fill: bool, dash: bool }
 pub enum Drag {
-    Stroke { pen: Pen, size: f32, pts: Vec<[f32; 3]> },
+    Stroke { pen: Pen, color: Rgb, size: f32, pts: Vec<[f32; 3]> },
     Laser(u64),
     Erase { objects: bool, size: f32, pts: Vec<P>, before: List },
-    Shape { a: P, b: P },
+    Shape { a: P, b: P, look: ShapeLook },
     Transform { id: u64, grab: Grab, start: P, t: Place, center: P, before: List, changed: bool },
     Select,
     Action(usize),
@@ -49,12 +52,14 @@ pub struct Board {
     pub k: f32,
     pub w: f32,
     pub h: f32,
+    /// Tutamak ve bildirim gibi parçaların, mantıksal boyuta göre büyüklüğü.
+    pub ui: f32,
 }
 impl Board {
     pub fn new() -> Board {
         Board {
             pages: vec![Page::new("none")], index: 0, selected: None, note: None, active: vec![], lasers: vec![], mouse: [-999.; 2], spot_r: 170., curtain_h: 0.,
-            wheel: None, snip: None, toast: None, ink: Pixmap::new(1, 1).unwrap(), dirty: vec![], next_id: 1, placed: 0, last_click: None, k: 1., w: 1., h: 1.,
+            wheel: None, snip: None, toast: None, ink: Pixmap::new(1, 1).unwrap(), dirty: vec![], next_id: 1, placed: 0, last_click: None, k: 1., w: 1., h: 1., ui: 1.,
         }
     }
     pub fn page(&self) -> &Page { &self.pages[self.index] }
@@ -76,8 +81,8 @@ impl Board {
     }
     fn pixels(&self, b: Box4) -> Option<[i32; 4]> {
         let k = self.k;
-        let r = [((b[0] * k).floor() as i32 - 1).max(0), ((b[1] * k).floor() as i32 - 1).max(0),
-            ((b[2] * k).ceil() as i32 + 1).min(self.ink.width() as i32), ((b[3] * k).ceil() as i32 + 1).min(self.ink.height() as i32)];
+        let r = [((b[0] * k).floor() as i32).saturating_sub(1).max(0), ((b[1] * k).floor() as i32).saturating_sub(1).max(0),
+            ((b[2] * k).ceil() as i32).saturating_add(1).min(self.ink.width() as i32), ((b[3] * k).ceil() as i32).saturating_add(1).min(self.ink.height() as i32)];
         (r[0] < r[2] && r[1] < r[3]).then_some(r)
     }
 }
@@ -101,6 +106,13 @@ fn note_object(g: &mut Gfx, st: &State, note: &Note, id: u64) -> Obj {
         o.t.y += want[1] - got[1];
     }
     o
+}
+
+/// Bildirimin ölçeği ve yeri; büyük boyutlarda da ekrana sığar.
+fn toast_box(g: &mut Gfx, text: &str, ui: f32, w: f32, h: f32) -> (f32, Box4) {
+    let full = g.measure(text, 15., REGULAR) + 40.;
+    let s = ui.min((w - 24.) / full).max(0.3);
+    (s, rect((w - full * s) / 2., h - 72. - 46. * s, full * s, 46. * s))
 }
 
 const ACTIONS: [(&str, &str); 4] = [("copy", "Çoğalt"), ("front", "Öne getir"), ("back", "Arkaya gönder"), ("trash", "Sil")];
@@ -200,6 +212,7 @@ impl App {
     }
     pub fn clear_page(&mut self) {
         self.finish_note();
+        self.end_wheel();
         if !self.board.page().objects.is_empty() { self.commit(vec![]); }
     }
     fn show_page(&mut self, index: usize) {
@@ -278,20 +291,17 @@ impl App {
         self.board.toast = Some((text.into(), Instant::now() + Duration::from_millis(3200)));
         self.mark_toast();
     }
-    fn toast_box(&mut self) -> Option<Box4> {
-        let (text, _) = self.board.toast.as_ref()?;
-        let s = self.st.scale;
-        let w = self.g.measure(text, 15. * s, REGULAR) + 40. * s;
-        Some(rect((self.board.w - w) / 2., self.board.h - 72. - 46. * s, w, 46. * s))
+    fn mark_toast(&mut self) {
+        let b = &self.board;
+        if let Some((text, _)) = &b.toast { let area = toast_box(&mut self.g, text, b.ui, b.w, b.h).1; self.board.mark(area); }
     }
-    fn mark_toast(&mut self) { if let Some(b) = self.toast_box() { self.board.mark(b); } }
 
     // ---- Seçim ----
 
     pub fn mark_selection(&mut self) {
         if self.st.tool != Tool::Select { return; }
         let Some(o) = self.board.selected_obj() else { return };
-        let (ui, b) = (self.st.scale, o.world_box());
+        let (ui, b) = (self.board.ui, o.world_box());
         let m = 46. * ui;
         let actions = actions_box(&o, ui, self.board.w, self.board.h);
         self.board.mark([b[0] - m, b[1] - m, b[2] + m, b[3] + m]);
@@ -314,6 +324,7 @@ impl App {
         self.swap(list);
     }
     pub fn selection_action(&mut self, i: usize) {
+        self.end_wheel();
         let Some(o) = self.board.selected_obj() else { return };
         let others: List = self.board.page().objects.iter().filter(|x| x.id != o.id).cloned().collect();
         match i {
@@ -333,7 +344,7 @@ impl App {
     }
     fn action_at(&self, p: P) -> Option<usize> {
         let o = self.board.selected_obj()?;
-        let b = actions_box(&o, self.st.scale, self.board.w, self.board.h);
+        let b = actions_box(&o, self.board.ui, self.board.w, self.board.h);
         contains(b, p).then(|| (((p[0] - b[0]) / (b[2] - b[0]) * 4.) as usize).min(3))
     }
 
@@ -410,19 +421,32 @@ impl App {
         erase_line(&mut b.ink.as_mut(), ts, size, &[from, [to[0] + 0.01, to[1]]]);
         b.mark(bounds([from, to].into_iter(), size / 2. + 1.));
     }
-    fn commit_erase(&mut self, size: f32, pts: &[P]) {
+    fn commit_erase(&mut self, size: f32, pts: &[P], start: &List) {
         let area = bounds(pts.iter().copied(), size / 2.);
         let (mut changed, mut list) = (false, vec![]);
         let before = self.board.page().objects.clone();
+        // Silgi yolu sık aralıklarla yoklanır; kutusu kesişse de değilmeyen nesneye kayıt eklenmez.
+        let mut path = vec![pts[0]];
+        for w in pts.windows(2) {
+            let n = (dist(w[0], w[1]) / (size / 4.)).ceil().clamp(1., 256.);
+            path.extend((1..=n as i32).map(|i| { let f = i as f32 / n; [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f] }));
+        }
         for o in &before {
-            if o.is_media() || !overlaps(o.world_box(), area) { list.push(o.clone()); continue; }
+            if o.is_media() || !overlaps(o.world_box(), area) || !path.iter().any(|p| o.hit(*p, size * 0.55 + 2.)) { list.push(o.clone()); continue; }
             changed = true;
             let mut next = (**o).clone();
             next.er.push(Erase { size: size / o.t.s, pts: pts.iter().map(|p| o.to_local(*p)).collect() });
             if !is_erased(&mut self.g, &next, self.board.w, self.board.h) { list.push(Rc::new(next)); }
         }
-        // Mürekkep sürtme sırasında zaten silindi; yeniden çizmek gerekmez.
-        if changed { self.board.page_mut().objects = list; self.remember(before); }
+        // Mürekkep sürtme sırasında zaten silindi. Yalnızca silerken başka parmakla sayfa değiştiyse yeniden çizilir.
+        let same = start.len() == before.len() && start.iter().zip(&before).all(|(a, b)| Rc::ptr_eq(a, b));
+        if changed {
+            self.mark_selection();
+            self.board.page_mut().objects = list;
+            if self.board.selected_obj().is_none() { self.board.selected = None; }
+            self.remember(before);
+        }
+        if !same { self.redraw_ink(area); }
     }
 
     // ---- İşaretçi ----
@@ -451,7 +475,7 @@ impl App {
     fn board_down(&mut self, e: &Pointer, button: Button, p: P) {
         if button == Button::Middle || self.board.active.iter().any(|a| a.0 == e.id) { return; }
         self.end_wheel();
-        self.panel.focus = None;
+        self.panel.focus = false;
         if self.st.tool != Tool::Mouse { self.host.focus(Win::Overlay); }
         if self.st.tool == Tool::Text && button == Button::Left {
             if let Some(at) = self.caret_at(p) {
@@ -478,14 +502,14 @@ impl App {
                 let size = match self.st.pen { Pen::Marker => self.st.marker_size, Pen::Brush => self.st.pen_size * 1.8, _ => self.st.pen_size };
                 let pts = vec![self.brush_point(e, p, None)];
                 self.board.mark(bounds([p].into_iter(), size + 2.));
-                Drag::Stroke { pen: self.st.pen, size, pts }
+                Drag::Stroke { pen: self.st.pen, color: self.st.color, size, pts }
             }
             Tool::Eraser => {
                 let (objects, size, before) = (self.st.erase_objects, self.st.eraser_size, self.board.page().objects.clone());
                 if objects { self.erase_objects(p, size) } else { self.erase_live(p, p, size) }
                 Drag::Erase { objects, size, pts: vec![p], before }
             }
-            Tool::Shape => Drag::Shape { a: p, b: p },
+            Tool::Shape => Drag::Shape { a: p, b: p, look: ShapeLook { kind: self.st.shape, color: self.st.color, size: self.st.shape_size, fill: self.st.fill, dash: self.st.dash } },
             Tool::Text => {
                 let hit = self.board.page().objects.iter().rfind(|o| matches!(o.kind, Kind::Text { .. }) && o.hit(p, 6.)).cloned();
                 if hit.is_some() || !had_note { self.begin_note(p, hit, e.touch); }
@@ -501,8 +525,9 @@ impl App {
         // Çizimler görsellerin üstünde durduğu için önce onlara bakılır.
         let hit = objects.iter().rfind(|o| !o.is_media() && o.hit(p, 6.)).or_else(|| objects.iter().rfind(|o| o.is_media() && o.hit(p, 6.))).cloned();
         if let Some(o) = self.board.selected_obj() {
-            let h = handles(&o, self.st.scale);
-            let near = |q: &P| dist(*q, p) < 22. * self.st.scale;
+            let ui = self.board.ui;
+            let h = handles(&o, ui);
+            let near = |q: &P| dist(*q, p) < 22. * ui;
             if near(&h[4]) { return self.begin_transform(pointer, &o, Grab::Rotate, p); }
             if h[..4].iter().any(near) { return self.begin_transform(pointer, &o, Grab::Scale, p); }
             if double && matches!(o.kind, Kind::Text { .. }) && contains(o.local_box(), o.to_local(p)) {
@@ -532,15 +557,15 @@ impl App {
             Drag::Erase { objects, size, pts, .. } => {
                 let last = *pts.last().unwrap();
                 if *objects {
-                    let steps = (dist(p, last) / 8.).ceil().max(1.) as i32;
+                    let steps = (dist(p, last) / 8.).ceil().clamp(1., 512.) as i32;
                     for i in 1..=steps { let f = i as f32 / steps as f32; self.erase_objects([last[0] + (p[0] - last[0]) * f, last[1] + (p[1] - last[1]) * f], *size); }
                 } else if dist(p, last) < 1. { self.board.active.push((id, drag)); return; } else { self.erase_live(last, p, *size); }
                 pts.push(p);
             }
-            Drag::Shape { a, b } => {
-                self.mark_shape(*a, *b);
-                *b = if e.shift { constrain(self.st.shape, *a, p) } else { p };
-                self.mark_shape(*a, *b);
+            Drag::Shape { a, b, look } => {
+                self.mark_shape(*a, *b, look);
+                *b = if e.shift { constrain(look.kind, *a, p) } else { p };
+                self.mark_shape(*a, *b, look);
             }
             Drag::Transform { id, grab, start, t, center, changed, .. } => if let Some(o) = self.board.find(*id).cloned() {
                 let mut n = *t;
@@ -564,15 +589,15 @@ impl App {
     fn board_up(&mut self, pointer: u32, p: P) {
         let Some(i) = self.board.active.iter().position(|a| a.0 == pointer) else { return };
         match self.board.active.swap_remove(i).1 {
-            Drag::Stroke { pen, size, pts } => { let id = self.board.id(); self.add(Obj::new(id, self.st.color, size, Kind::Stroke { pen, pts })); }
+            Drag::Stroke { pen, color, size, pts } => { let id = self.board.id(); self.add(Obj::new(id, color, size, Kind::Stroke { pen, pts })); }
             Drag::Laser(id) => if let Some(l) = self.board.lasers.iter_mut().find(|l| l.id == id) { l.held = false; },
             Drag::Erase { objects: true, before, .. } => if before.len() != self.board.page().objects.len() { self.remember(before); },
-            Drag::Erase { size, pts, .. } => self.commit_erase(size, &pts),
-            Drag::Shape { a, b } => {
-                self.mark_shape(a, b);
+            Drag::Erase { size, pts, before, .. } => self.commit_erase(size, &pts, &before),
+            Drag::Shape { a, b, look } => {
+                self.mark_shape(a, b, &look);
                 if dist(a, b) > 4. {
                     let id = self.board.id();
-                    self.add(Obj::new(id, self.st.color, self.st.shape_size, Kind::Shape { kind: self.st.shape, a, b, fill: self.st.fill, dash: self.st.dash }));
+                    self.add(Obj::new(id, look.color, look.size, Kind::Shape { kind: look.kind, a, b, fill: look.fill, dash: look.dash }));
                 }
             }
             Drag::Transform { before, changed, .. } => if changed { self.remember(before); },
@@ -580,9 +605,9 @@ impl App {
             Drag::Action(i) => if self.action_at(p) == Some(i) { self.selection_action(i); },
         }
     }
-    fn mark_shape(&mut self, a: P, b: P) {
-        let size = self.st.shape_size;
-        self.board.mark(bounds(shape_lines(self.st.shape, a, b, size).iter().flat_map(|l| l.p.iter().copied()), size / 2. + 2.));
+    fn mark_shape(&mut self, a: P, b: P, look: &ShapeLook) {
+        let size = look.size;
+        self.board.mark(bounds(shape_lines(look.kind, a, b, size).iter().flat_map(|l| l.p.iter().copied()), size / 2. + 2.));
     }
     /// Araç değişirken veya pencere gizlenirken yarım kalan hareketler bitirilir.
     pub fn end_drags(&mut self) {
@@ -623,9 +648,10 @@ impl App {
             Phase::Move => if s.from.is_some() { s.to = p; } else { return },
             Phase::Up => if let Some(from) = s.from {
                 let (r, k) = (bounds([from, p].into_iter(), 0.), self.board.k);
+                let r = [r[0].max(0.), r[1].max(0.), r[2].min(self.board.w), r[3].min(self.board.h)];
                 let s = self.board.snip.take().unwrap();
                 if r[2] - r[0] > 8. && r[3] - r[1] > 8. {
-                    let cut = IntRect::from_ltrb((r[0].max(0.) * k) as i32, (r[1].max(0.) * k) as i32, ((r[2] * k) as i32).min(s.pic.width() as i32), ((r[3] * k) as i32).min(s.pic.height() as i32));
+                    let cut = IntRect::from_ltrb((r[0] * k) as i32, (r[1] * k) as i32, ((r[2] * k) as i32).min(s.pic.width() as i32), ((r[3] * k) as i32).min(s.pic.height() as i32));
                     if let Some(png) = cut.and_then(|c| s.pic.clone_rect(c)).and_then(|c| c.encode_png().ok()) { self.add_bytes(&png, Some(r)); }
                 }
                 self.update_input();
@@ -651,10 +677,11 @@ impl App {
     pub fn board_tick(&mut self, now: Instant) -> Option<Duration> {
         let mut wait: Option<Duration> = None;
         let mut soon = |d: Duration| wait = Some(wait.map_or(d, |w: Duration| w.min(d)));
-        for l in &mut self.board.lasers { l.pts.retain(|p| (now - p.1).as_secs_f32() < LASER_LIFE); }
         if !self.board.lasers.is_empty() {
+            // Süresi dolan noktalar atılmadan önce işaretlenir; yoksa hızlı çizilen kuyruk ekranda kalır.
             let boxes: Vec<Box4> = self.board.lasers.iter().filter(|l| !l.pts.is_empty()).map(|l| bounds(l.pts.iter().map(|p| p.0), 60.)).collect();
             for b in boxes { self.board.mark(b); }
+            for l in &mut self.board.lasers { l.pts.retain(|p| now.saturating_duration_since(p.1).as_secs_f32() < LASER_LIFE); }
             self.board.lasers.retain(|l| l.held || !l.pts.is_empty());
             if self.board.lasers.iter().any(|l| !l.pts.is_empty()) { soon(Duration::from_millis(16)); } else { self.board.mark_all(); }
         }
@@ -665,7 +692,7 @@ impl App {
         if !self.away() {
             let page = self.board.page().objects.clone();
             let files = page.iter().filter_map(|o| match &o.kind { Kind::Media { src: Src::File(f), .. } => Some(f.as_str()), _ => None });
-            let (changed, next) = self.media.advance(&self.g, files);
+            let (changed, next) = self.media.advance(&self.g, media::Place::Board, files);
             for o in &page {
                 if let Kind::Media { src: Src::File(f), .. } = &o.kind { if changed.contains(&f.as_str()) { let b = o.world_box(); self.board.mark(b); } }
             }
@@ -706,29 +733,28 @@ impl App {
             pm.draw_pixmap(-r[0], -r[1], b.ink.as_ref(), &plain, Transform::identity(), None);
             for (_, d) in &b.active {
                 match d {
-                    Drag::Stroke { pen, size, pts } => draw_stroke(pm, ts, *pen, st.color, *size, pts),
-                    Drag::Shape { a, b } => draw_shape(pm, ts, st.color, st.shape_size, (st.shape, *a, *b, st.fill, st.dash)),
+                    Drag::Stroke { pen, color, size, pts } => draw_stroke(pm, ts, *pen, *color, *size, pts),
+                    Drag::Shape { a, b, look } => draw_shape(pm, ts, look.color, look.size, (look.kind, *a, *b, look.fill, look.dash)),
                     _ => {}
                 }
             }
             for l in &b.lasers { draw_laser(pm, ts, l); }
             if let Some(note) = &b.note { draw_note(g, pm, ts, st, note); }
         }
-        if st.tool == Tool::Select { if let Some(o) = b.selected_obj() { draw_selection(g, pm, ts, st, &o, b.w, b.h); } }
+        if st.tool == Tool::Select { if let Some(o) = b.selected_obj() { draw_selection(g, pm, ts, st, &o, b.ui, b.w, b.h); } }
         if st.curtain {
             fill(pm, ts, [0., 0., b.w, b.curtain_h], 0., [0x16, 0x20, 0x1f], 1.);
             fill(pm, ts, [0., b.curtain_h, b.w, b.curtain_h + 6.], 0., DARK.accent, 1.);
         }
         if st.spot {
             let mut p = PathBuilder::new();
-            p.push_rect(Rect::from_xywh(0., 0., b.w, b.h).unwrap());
+            if let Some(r) = Rect::from_xywh(0., 0., b.w, b.h) { p.push_rect(r); }
             p.push_circle(b.mouse[0], b.mouse[1], b.spot_r);
             if let Some(p) = p.finish() { pm.fill_path(&p, &paint([5, 9, 9], 0.8), FillRule::EvenOdd, ts, None); }
         }
         if let Some((text, _)) = &b.toast {
-            let (s, th) = (st.scale, if st.light { LIGHT } else { DARK });
-            let w = g.measure(text, 15. * s, REGULAR) + 40. * s;
-            let t = rect((b.w - w) / 2., b.h - 72. - 46. * s, w, 46. * s);
+            let th = if st.light { LIGHT } else { DARK };
+            let (s, t) = toast_box(g, text, b.ui, b.w, b.h);
             fill(pm, ts, t, 14. * s, th.surface, 1.);
             frame(pm, ts, t, 14. * s, 1., th.line, 1.);
             g.text(pm, ts, text, t[0] + 20. * s, (t[1] + t[3]) / 2., 15. * s, REGULAR, th.text);
@@ -742,7 +768,7 @@ impl App {
     /// Sayfanın tamamını PDF için çizer; masaüstü üstündeki çizimler beyaz zemine konur.
     pub fn page_image(&mut self, i: usize) -> Pixmap {
         let App { board: b, g, media, .. } = self;
-        let mut pic = Pixmap::new(b.w as u32, b.h as u32).expect("ekran boyutu");
+        let mut pic = Pixmap::new(b.w.max(1.) as u32, b.h.max(1.) as u32).expect("ekran boyutu");
         let (pm, ts, page) = (&mut pic.as_mut(), Transform::identity(), &b.pages[i]);
         draw_background(pm, ts, if page.bg == "none" { "white" } else { page.bg }, b.w, b.h);
         for o in &page.objects { if let Kind::Media { src, at } = &o.kind { media.draw(g, pm, object_ts(o, ts), src, *at); } }
@@ -770,7 +796,7 @@ fn draw_laser(pm: &mut PixmapMut, ts: Transform, l: &Laser) {
         // Her katman ayrı çizilip tek seferde saydamlaştırılır; yoksa parçaların ek yerleri belli olur.
         let Some(mut layer) = Pixmap::new(pm.width(), pm.height()) else { return };
         for w in l.pts.windows(2) {
-            let fade = 1. - (now - w[1].1).as_secs_f32() / LASER_LIFE;
+            let fade = 1. - now.saturating_duration_since(w[1].1).as_secs_f32() / LASER_LIFE;
             let mut p = PathBuilder::new();
             p.move_to(w[0].0[0], w[0].0[1]);
             p.line_to(w[1].0[0] + 0.01, w[1].0[1]);
@@ -797,8 +823,8 @@ fn draw_note(g: &mut Gfx, pm: &mut PixmapMut, ts: Transform, st: &State, note: &
         pm.stroke_path(&p, &paint(DARK.accent, 1.), &Stroke { width: 2. / o.t.s, dash: StrokeDash::new(vec![7. / o.t.s, 5. / o.t.s], 0.), ..Default::default() }, local, None);
     }
 }
-fn draw_selection(g: &mut Gfx, pm: &mut PixmapMut, ts: Transform, st: &State, o: &Obj, w: f32, h: f32) {
-    let (s, th) = (st.scale, if st.light { LIGHT } else { DARK });
+fn draw_selection(g: &mut Gfx, pm: &mut PixmapMut, ts: Transform, st: &State, o: &Obj, s: f32, w: f32, h: f32) {
+    let th = if st.light { LIGHT } else { DARK };
     let hs = handles(o, s);
     let mut p = PathBuilder::new();
     p.move_to(hs[0][0], hs[0][1]);
@@ -827,7 +853,7 @@ fn draw_snip(g: &mut Gfx, pm: &mut PixmapMut, ts: Transform, r: [i32; 4], s: &Sn
     pm.draw_pixmap(-r[0], -r[1], s.pic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     let b = s.from.map_or([-9.; 4], |f| bounds([f, s.to].into_iter(), 0.));
     let mut p = PathBuilder::new();
-    p.push_rect(Rect::from_xywh(0., 0., w, h).unwrap());
+    if let Some(r) = Rect::from_xywh(0., 0., w, h) { p.push_rect(r); }
     if let Some(hole) = Rect::from_ltrb(b[0], b[1], b[2], b[3]) { p.push_rect(hole); }
     if let Some(p) = p.finish() { pm.fill_path(&p, &paint([5, 9, 9], 0.5), FillRule::EvenOdd, ts, None); }
     if s.from.is_some() { frame(pm, ts, b, 0., 2., DARK.accent, 1.); }

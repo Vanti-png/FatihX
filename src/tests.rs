@@ -9,7 +9,7 @@ const W: i32 = 1280;
 const H: i32 = 760;
 struct Layer { area: Area, shown: bool, pic: Pixmap }
 #[derive(Default)]
-struct Fake { layers: Vec<Layer>, pass: bool }
+struct Fake { layers: Vec<Layer>, pass: bool, task: bool }
 struct FakeHost(Rc<RefCell<Fake>>);
 impl Host for FakeHost {
     fn screens(&self) -> Vec<Screen> { vec![Screen { area: [0, 0, W, H], work: [0, 0, W, H - 40], scale: 1. }] }
@@ -28,6 +28,7 @@ impl Host for FakeHost {
     fn expose(&mut self, _: Win, _: Area) {}
     fn pass_through(&mut self, on: bool) { self.0.borrow_mut().pass = on; }
     fn focus(&mut self, _: Win) {}
+    fn taskbar(&mut self, on: bool) { self.0.borrow_mut().task = on; }
     fn cursor(&mut self, _: Win, _: Cursor) {}
     fn mouse(&self) -> [f32; 2] { [400., 300.] }
     fn capture(&mut self, a: Area) -> Result<Pixmap, String> {
@@ -50,7 +51,9 @@ impl Rig {
         Rig { app, fake, dir }
     }
     fn pointer(&mut self, win: Win, phase: Phase, at: P) {
-        let (area, _) = self.app.area_of(win).unwrap();
+        let (area, k) = self.app.area_of(win).unwrap();
+        // Çubuk ve panelde konumlar %100 boyuttaki birimlerle verilir.
+        let at = if win == Win::Overlay { at } else { at.map(|v| v * k) };
         let screen = [at[0] + area[0] as f32, at[1] + area[1] as f32];
         self.app.event(Event::Pointer(Pointer { win, id: 0, phase, at, screen, touch: false, pressure: None, shift: false }));
     }
@@ -172,14 +175,14 @@ impl Rig {
 #[test] fn paneller_ve_ayarlar() {
     let mut r = Rig::new("panel");
     r.app.set_background("grid");
-    for (i, p) in [Panel::Pen, Panel::Color, Panel::Eraser, Panel::Shape, Panel::Text, Panel::Sticker, Panel::Board, Panel::Tools, Panel::AskQuit].into_iter().enumerate() {
+    for (i, p) in [Panel::Pen, Panel::Color, Panel::Eraser, Panel::Shape, Panel::Text, Panel::Sticker, Panel::Board, Panel::Tools, Panel::Settings, Panel::AskQuit].into_iter().enumerate() {
         r.app.open_panel(p, 100.);
         r.app.tick();
         assert!(r.app.area_of(Win::Panel).is_some());
         r.shot(&format!("panel{i}-{p:?}"));
     }
     r.app.open_panel(Panel::Sticker, 250.);
-    for t in [crate::panels::Tab::Emoji, crate::panels::Tab::Search, crate::panels::Tab::Mine] { r.app.show_tab(t); r.app.repaint_all(); r.shot(&format!("sekme-{t:?}")); }
+    for t in [crate::panels::Tab::Emoji, crate::panels::Tab::Sticker] { r.app.show_tab(t); r.app.repaint_all(); r.shot(&format!("sekme-{t:?}")); }
     r.app.st.light = true;
     r.app.set_timer(true);
     r.app.set_curtain(true);
@@ -228,6 +231,89 @@ impl Rig {
     r.shot("kesilen");
 }
 
+#[test] fn cubuk_gizlenince_gorev_cubuguna_gelir() {
+    let mut r = Rig::new("gizle");
+    r.app.run(Cmd::HideBar);
+    r.app.tick();
+    assert!(r.fake.borrow().task && r.app.area_of(Win::Bar).is_none());
+    // Ekran değişse de çubuk kendiliğinden dönmez.
+    r.app.event(Event::Display);
+    assert!(r.app.area_of(Win::Bar).is_none());
+    r.app.event(Event::ShowBar);
+    assert!(!r.fake.borrow().task && r.app.area_of(Win::Bar).is_some());
+}
+
+#[test] fn arayuz_boyutu_ekrana_sigar() {
+    let mut r = Rig::new("boyut");
+    let mut widths = vec![];
+    for (i, s) in [0.1, 0.5, 1., 1.5, 2., 3., 9.].into_iter().enumerate() {
+        r.app.set_scale(s);
+        for p in [Panel::Settings, Panel::Sticker, Panel::Shape] {
+            r.app.open_panel(p, 600.);
+            r.app.tick();
+            for w in [Win::Bar, Win::Panel] {
+                let (a, _) = r.app.area_of(w).unwrap();
+                assert!(a[0] >= 0 && a[1] >= 0 && a[0] + a[2] <= W && a[1] + a[3] <= H - 40, "{s} {w:?} {a:?}");
+            }
+        }
+        widths.push(r.app.area_of(Win::Bar).unwrap().0[2]);
+        r.shot(&format!("boyut{i}"));
+    }
+    assert!((r.app.st.scale - 3.).abs() < 0.01 && widths[0] == widths[1], "sınırlar 50 ve 300");
+    assert!(widths.windows(2).all(|w| w[0] <= w[1]) && widths[1] < widths[2] && widths[2] < widths[4], "{widths:?}");
+}
+
+#[test] fn bozuk_ayar_dosyasi_gorselleri_silmez() {
+    let mut r = Rig::new("bozuk");
+    r.app.add_bytes(&crate::media::tests::gif(), None);
+    r.app.save_settings();
+    let file = r.dir.join("ayarlar.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("media/") && !r.dir.join("ayarlar.json.yeni").exists());
+    std::fs::write(&file, b"{\"library\": [").unwrap();
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    fake.borrow_mut().layers = WINS.iter().map(|_| Layer { area: [0; 4], shown: false, pic: Pixmap::new(1, 1).unwrap() }).collect();
+    let app = App::new(Box::new(FakeHost(fake)), Arc::new(|| {}), r.dir.clone());
+    assert_eq!(app.st.library, r.app.st.library);
+    assert!(app.media.path(&app.st.library[0]).exists() && r.dir.join("ayarlar.json.bak").exists());
+}
+
+#[test] fn gorseli_silinmis_calisma_yine_kaydedilir() {
+    let mut r = Rig::new("eksik");
+    r.app.add_bytes(&crate::media::tests::gif(), None);
+    let lost = r.app.media.path(&r.app.st.library[0]);
+    std::fs::remove_file(lost).unwrap();
+    assert_eq!(r.app.save_project(&r.dir.join("a.fatihx")).unwrap(), 1);
+}
+
+/// İnternet ister. Üç sitede de arar, önizlemeleri indirir ve bir GIF'i tahtaya koyar.
+#[test] #[ignore] fn gif_arama_gercek_sitelerde() {
+    use crate::{panels::Tab, sites::Site};
+    let wait = |r: &mut Rig, ms: u64| for _ in 0..ms / 20 { r.app.tick(); std::thread::sleep(std::time::Duration::from_millis(20)); };
+    let mut r = Rig::new("gif");
+    r.app.set_background("grid");
+    r.app.open_panel(Panel::Sticker, 100.);
+    wait(&mut r, 15000);
+    r.shot("gif-konular");
+    for (_, name, _) in Site::ALL {
+        let site = Site::ALL.iter().find(|s| s.1 == name).unwrap().0;
+        r.app.st.site = site;
+        for (tab, topic) in [(Tab::Gif, "kedi"), (Tab::Sticker, "alkış"), (Tab::Gif, "")] {
+            r.app.show_tab(tab);
+            if topic.is_empty() { r.app.show_trending(); } else { r.app.show_topic(topic); }
+            wait(&mut r, 6000);
+            println!("{name} {tab:?} {topic:?}: {} {:?}", r.app.search.list.len(), r.app.search.load);
+            r.shot(&format!("gif-{name}-{tab:?}-{}", topic.len()));
+        }
+    }
+    r.app.show_topic("kedi");
+    wait(&mut r, 3000);
+    r.click(Win::Panel, [60., 150.]);
+    r.app.import_url("https://giphy.com/gifs/f5T1Wp8NZiz3tkM6mb").unwrap();
+    wait(&mut r, 8000);
+    r.shot("gif-eklendi");
+    assert_eq!(r.count(), 2);
+}
+
 /// İnternet ister: cargo test -- --ignored
 #[test] #[ignore] fn gorsel_internetten_iner() {
     let data = download("https://raw.githubusercontent.com/Vanti-png/FatihX/main/LICENSE", 1 << 20).unwrap();
@@ -268,6 +354,7 @@ impl Rig {
     }
     r.app.add_media(Src::Emoji("🚀".into()), Some([690., 440., 820., 570.]));
     r.app.set_tool(Tool::Pen);
+    r.app.show_tab(crate::panels::Tab::Sticker);
     r.app.open_panel(Panel::Sticker, 291.);
     r.shot("ekran");
 }

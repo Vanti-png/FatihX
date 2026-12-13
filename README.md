@@ -12,7 +12,7 @@ Akıllı tahtalar ve bilgisayarlar için modern, özgür bir ekran kalemi. Açı
 | --- | --- |
 | `FatihX-Kurulum` | Windows 10 ve 11 |
 | `FatihX-Portable` | Windows 10 ve 11, kurmadan çalıştırmak isteyenler |
-| `FatihX-EskiBilgisayar-32bit` | Windows 7 ve 8, 32 bit Windows 10. GIF arama penceresi yoktur; gerisi aynıdır |
+| `FatihX-EskiBilgisayar-32bit` | Windows 7 ve 8, 32 bit Windows 10. Tarayıcı penceresi yoktur, GIF araması panelde çalışır |
 | `fatihx_..._amd64.deb` | Pardus, Debian, Ubuntu, Linux Mint |
 | `fatihx-...-linux-x86_64` | Diğer Linux dağıtımları, tek dosya |
 
@@ -28,15 +28,15 @@ Ekran kartı hızlandırması ve tarayıcı motoru gerektirmez; çizimi işlemci
 
 - **Kalemler:** kalem, basınca veya hıza duyarlı fırça, fosforlu, kendiliğinden kaybolan lazer. 24 hazır renk ve özel renk.
 - **Sticker ve GIF:** 18 özgün hareketli sticker, 161 emoji, kendi GIF / PNG / JPG / WebP / SVG dosyaların. Dosyadan, panodan, bağlantıdan veya (Windows'ta) sürükleyip bırakarak eklenir; taşınır, büyütülür, döndürülür.
-- **GIF arama:** Klipy, Giphy ve Tenor uygulamanın içinde açılır; GIF'e tıklayınca ekrana eklenir. Windows'ta Edge WebView2, Linux'ta `libwebkit2gtk-4.1-0` kullanır.
+- **GIF arama:** konular ve arama kutusu panelin içindedir; Klipy, Giphy veya Tenor'dan gelen GIF'e tıklayınca ekrana eklenir. Sitenin kendi sayfası da açılabilir (Windows'ta Edge WebView2, Linux'ta `libwebkit2gtk-4.1-0` ile).
 - **Şekiller:** 18 şekil; oklar, çokgenler, prizma, silindir, koni, koordinat düzlemi, sayı doğrusu.
 - **Silgi:** sürterek silme veya nesneyi tümüyle silme. 100 adıma kadar geri alma.
 - **Tahta:** beyaz, krem, siyah, yeşil, kareli, çizgili, noktalı ve nota zeminleri; çoklu sayfa.
 - **Sunum araçları:** spot ışığı, perde, geri sayım sayacı.
 - **Kaydetme:** ekran görüntüsü, ekrandan kesme, çok sayfalı PDF, yeniden açılabilen `.fatihx` dosyası.
-- Çoklu dokunma, açık ve koyu tema, akıllı tahtalar için üç arayüz boyu.
+- Çoklu dokunma, açık ve koyu tema, çözünürlüğe göre seçilen ve %50 ile %300 arasında değiştirilebilen arayüz boyutu.
 
-Çizimlerin ve görsellerin bilgisayarında kalır. Uygulama yalnızca GIF aradığında veya bağlantıdan görsel eklediğinde internete bağlanır. GIF'lerin hakları sahiplerine aittir.
+Çizimlerin ve görsellerin bilgisayarında kalır. Uygulama yalnızca GIF sekmesini açtığında, GIF aradığında veya bağlantıdan görsel eklediğinde internete bağlanır. GIF'lerin hakları sahiplerine aittir.
 
 ## Kısayollar
 
@@ -64,7 +64,7 @@ Bir araca ikinci kez basınca ayarları açılır.
 
 - En iyi sonuç X11 oturumunda alınır. Wayland oturumunda `Ctrl+F9` gibi her yerde çalışan kısayollar yalnızca FatihX öndeyken çalışır ve ekran görüntüsü için `gnome-screenshot`, `grim` veya `spectacle` gerekir.
 - Pencere birleştirmesi (compositing) kapalı masaüstlerinde `xcompmgr` kendiliğinden başlatılır.
-- Gizlenen araç çubuğu, program yeniden açılınca geri gelir.
+- Gizlenen araç çubuğu görev çubuğundaki FatihX düğmesiyle, görev çubuğu yoksa program yeniden açılınca geri gelir.
 
 ## Kaynaktan derleme
 

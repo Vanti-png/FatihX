@@ -12,6 +12,7 @@ mod panels;
 mod pdf;
 mod platform;
 mod render;
+mod search;
 mod sites;
 mod state;
 #[cfg(test)]

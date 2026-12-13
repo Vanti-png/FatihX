@@ -152,12 +152,21 @@ impl<'a> Ui<'a> {
         self.fill(rect(knob[0] + if on { 19. } else { 3. }, cy - 9., 18., 18.), 9., [255; 3]);
         clicked
     }
-    /// Tek satırlık yazı kutusu; tıklandıysa imlecin gideceği yeri döner.
+    /// Resmi kutuyu dolduracak biçimde, köşeleri yuvarlak koyar.
+    pub fn picture(&mut self, r: Box4, radius: f32, pic: PixmapRef) {
+        let (w, h, pw, ph) = (r[2] - r[0], r[3] - r[1], pic.width() as f32, pic.height() as f32);
+        let s = (w / pw).max(h / ph);
+        let place = Transform::from_row(s, 0., 0., s, r[0] + (w - pw * s) / 2., r[1] + (h - ph * s) / 2.);
+        let shader = Pattern::new(pic, SpreadMode::Pad, FilterQuality::Bilinear, 1., place);
+        if let Some(p) = round_rect(r, radius) { self.pm.fill_path(&p, &Paint { shader, anti_alias: true, ..Default::default() }, FillRule::Winding, self.ts, None); }
+    }
+    /// Tek satırlık yazı kutusu; iki yanında simge için yer kalır. Tıklandıysa imlecin gideceği yeri döner.
     pub fn field(&mut self, r: Box4, edit: &Edit, hint: &str, focused: bool) -> Option<usize> {
         let th = self.th;
-        let (_, clicked) = self.touch(r, "");
         self.fill(r, 12., th.raised);
         self.frame(r, 12., if focused { 2. } else { 1. }, if focused { th.accent } else { th.line });
+        let r = [r[0] + 28., r[1], r[2] - 28., r[3]];
+        let (_, clicked) = self.touch(r, "");
         let (cy, inner) = ((r[1] + r[3]) / 2., r[2] - r[0] - 24.);
         let caret = self.g.measure(&edit.text[..edit.caret], 13., REGULAR);
         let shift = (caret - inner).max(0.);

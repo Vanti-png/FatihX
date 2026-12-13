@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Görseller: tür tanıma, GIF/WebP oynatma ve hareketli sticker'lar.
-use crate::{geometry::*, gfx::*};
+use crate::{geometry::{Box4, Src, P}, gfx::*};
 use image::{codecs::{gif::GifDecoder, webp::WebPDecoder}, AnimationDecoder, DynamicImage, Frames, ImageDecoder, ImageReader};
 use std::{collections::HashMap, io::Cursor, rc::Rc, sync::Arc, time::{Duration, Instant}};
 use tiny_skia::*;
@@ -32,14 +32,18 @@ fn to_pixmap(img: image::RgbaImage) -> Option<Pixmap> {
     Pixmap::from_vec(data, IntSize::from_wh(w, h)?)
 }
 
-struct Animation { bytes: Arc<[u8]>, webp: bool, frames: Frames<'static>, pic: Pixmap, until: Instant, count: usize }
+/// Küçücük bir dosya dev bir tuval bildirip belleği tüketemesin.
+fn fits(d: &impl ImageDecoder) -> bool { let (w, h) = d.dimensions(); w as u64 * h as u64 <= 4096 * 4096 }
+
+/// `shown`: kareyi en son gören yerler, [tahta, panel]. Aynı GIF ikisinde de görünebilir.
+struct Animation { bytes: Arc<[u8]>, webp: bool, frames: Frames<'static>, pic: Pixmap, until: Instant, count: usize, frame: u32, shown: [u32; 2] }
 fn frames(bytes: &Arc<[u8]>, webp: bool) -> Option<Frames<'static>> {
     let data = Cursor::new(bytes.clone());
     Some(if webp {
         let d = WebPDecoder::new(data).ok()?;
-        if !d.has_animation() { return None; }
+        if !d.has_animation() || !fits(&d) { return None; }
         d.into_frames()
-    } else { GifDecoder::new(data).ok()?.into_frames() })
+    } else { let d = GifDecoder::new(data).ok()?; if !fits(&d) { return None; } d.into_frames() })
 }
 impl Animation {
     /// Yalnızca geçerli kare bellekte tutulur; büyük GIF'ler eski bilgisayarı doldurmaz.
@@ -51,6 +55,7 @@ impl Animation {
         };
         let Some(f) = next else { self.until = Instant::now() + Duration::from_secs(1 << 30); return false };
         self.count += 1;
+        self.frame = self.frame.wrapping_add(1);
         let (n, d) = f.delay().numer_denom_ms();
         let ms = n / d.max(1);
         // Tarayıcılar gibi: süresi olmayan kareler 100 ms sayılır.
@@ -64,7 +69,7 @@ impl Animation {
 enum Player {
     Still(Pixmap),
     Anim(Box<Animation>),
-    Svg { tree: Box<resvg::usvg::Tree>, pic: Pixmap },
+    Svg { tree: Box<resvg::usvg::Tree>, pic: Pixmap, side: u32 },
     Sticker,
     Broken,
 }
@@ -140,10 +145,13 @@ fn sticker_layers(g: &Gfx, svg: &str, px: f32) -> Vec<Layer> {
 }
 const STICKER_STEP: Duration = Duration::from_millis(50);
 
-pub struct Media { dir: std::path::PathBuf, players: HashMap<String, Player>, stickers: HashMap<(String, u32), Rc<Vec<Layer>>>, start: Instant, next_sticker: Instant }
+/// Görselin ilerletildiği yer; tahta ile panel birbirinin zamanlamasını bozmaz.
+#[derive(Clone, Copy)]
+pub enum Place { Board, Panel }
+pub struct Media { dir: std::path::PathBuf, players: HashMap<String, Player>, stickers: HashMap<(String, u32), Rc<Vec<Layer>>>, start: Instant, next_sticker: [Instant; 2], web: HashMap<String, Arc<[u8]>> }
 impl Media {
     pub fn new(dir: std::path::PathBuf) -> Media {
-        Media { dir, players: HashMap::new(), stickers: HashMap::new(), start: Instant::now(), next_sticker: Instant::now() }
+        Media { dir, players: HashMap::new(), stickers: HashMap::new(), start: Instant::now(), next_sticker: [Instant::now(); 2], web: HashMap::new() }
     }
     pub fn path(&self, src: &str) -> std::path::PathBuf { self.dir.join(src.rsplit('/').next().unwrap_or("")) }
 
@@ -151,19 +159,20 @@ impl Media {
         if let Some(name) = src.strip_prefix("stickers/") {
             return STICKERS.iter().any(|s| Some(s.0) == name.strip_suffix(".svg")).then_some(Player::Sticker);
         }
-        let bytes: Arc<[u8]> = std::fs::read(self.path(src)).ok()?.into();
+        let bytes: Arc<[u8]> = if src.starts_with("web:") { self.web.get(src)?.clone() } else { std::fs::read(self.path(src)).ok()?.into() };
         let kind = sniff(&bytes)?;
         if kind == "svg" {
             let tree = g.svg(&bytes)?;
-            return Some(Player::Svg { tree: Box::new(tree), pic: Pixmap::new(1, 1)? });
+            return Some(Player::Svg { tree: Box::new(tree), pic: Pixmap::new(1, 1)?, side: 0 });
         }
         if matches!(kind, "gif" | "webp") {
             if let Some(frames) = frames(&bytes, kind == "webp") {
-                let mut a = Animation { bytes: bytes.clone(), webp: kind == "webp", frames, pic: Pixmap::new(1, 1)?, until: Instant::now(), count: 0 };
+                let mut a = Animation { bytes: bytes.clone(), webp: kind == "webp", frames, pic: Pixmap::new(1, 1)?, until: Instant::now(), count: 0, frame: 0, shown: [0; 2] };
                 return a.step().then(|| Player::Anim(Box::new(a)));
             }
         }
         let mut decoder = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+        if decoder.total_bytes() > 256 * 1024 * 1024 { return None; }
         let orientation = decoder.orientation().ok();
         let mut img = DynamicImage::from_decoder(decoder).ok()?;
         if let Some(o) = orientation { img.apply_orientation(o); }
@@ -199,7 +208,7 @@ impl Media {
         let file = match src {
             Src::Emoji(e) => {
                 let side = w.min(h);
-                let pic = g.emoji(e, (px.ceil() as u32).next_multiple_of(16));
+                let pic = g.emoji(e, (px.ceil() as u32).clamp(1, 1024).next_multiple_of(16));
                 let t = ts.pre_translate((at[0] + at[2] - side) / 2., (at[1] + at[3] - side) / 2.).pre_scale(side / pic.width() as f32, side / pic.height() as f32);
                 return pm.draw_pixmap(0, 0, pic.as_ref().as_ref(), &smooth(), t, None);
             }
@@ -231,12 +240,13 @@ impl Media {
         match self.player(g, file) {
             Player::Still(p) => put(pm, p.as_ref()),
             Player::Anim(a) => put(pm, a.pic.as_ref()),
-            Player::Svg { tree, pic } => {
-                let side = (px.ceil() as u32).next_multiple_of(64).min(2048) as f32;
-                if pic.width().max(pic.height()) as f32 != side {
+            Player::Svg { tree, pic, side } => {
+                let want = (px.ceil() as u32).clamp(1, 2048).next_multiple_of(64);
+                if *side != want {
+                    *side = want;
                     let s = tree.size();
-                    let k = side / s.width().max(s.height());
-                    if let Some(mut p) = Pixmap::new(((s.width() * k) as u32).max(1), ((s.height() * k) as u32).max(1)) {
+                    let k = want as f32 / s.width().max(s.height());
+                    if let Some(mut p) = Pixmap::new(((s.width() * k).round() as u32).max(1), ((s.height() * k).round() as u32).max(1)) {
                         resvg::render(tree, Transform::from_scale(p.width() as f32 / s.width(), p.height() as f32 / s.height()), &mut p.as_mut());
                         *pic = p;
                     }
@@ -246,18 +256,31 @@ impl Media {
             _ => {}
         }
     }
+    /// Arama sonucundaki bir önizlemeyi yalnızca bellekte tutar; adı "web:" ile başlar.
+    pub fn keep_web(&mut self, src: String, data: Vec<u8>) { self.players.remove(&src); self.web.insert(src, data.into()); }
+    pub fn has_web(&self, src: &str) -> bool { self.web.contains_key(src) }
+    pub fn drop_web(&mut self, keep: impl Fn(&str) -> bool) {
+        self.web.retain(|s, _| keep(s));
+        self.players.retain(|s, _| !s.starts_with("web:") || keep(s));
+    }
+    /// Görselin geçerli karesi; yalnızca piksel tabanlı türlerde.
+    pub fn frame(&mut self, g: &Gfx, src: &str) -> Option<PixmapRef<'_>> {
+        match self.player(g, src) { Player::Still(p) => Some(p.as_ref()), Player::Anim(a) => Some(a.pic.as_ref()), _ => None }
+    }
     /// Görünen görselleri ilerletir. Karesi değişenleri ve bir sonraki değişime kalan süreyi döner.
-    pub fn advance<'a>(&mut self, g: &Gfx, visible: impl Iterator<Item = &'a str>) -> (Vec<&'a str>, Option<Duration>) {
+    pub fn advance<'a>(&mut self, g: &Gfx, place: Place, visible: impl Iterator<Item = &'a str>) -> (Vec<&'a str>, Option<Duration>) {
         let now = Instant::now();
         let (mut changed, mut next): (Vec<&str>, Option<Instant>) = (vec![], None);
-        let step = now >= self.next_sticker;
+        let place = place as usize;
+        let step = now >= self.next_sticker[place];
         for src in visible {
             if changed.contains(&src) { continue; }
             let until = if src.starts_with("stickers/") {
-                if step { changed.push(src); self.next_sticker = now + STICKER_STEP; }
-                self.next_sticker
+                if step { changed.push(src); self.next_sticker[place] = now + STICKER_STEP; }
+                self.next_sticker[place]
             } else if let Player::Anim(a) = self.player(g, src) {
-                if a.until <= now && a.step() { changed.push(src); }
+                if a.until <= now { a.step(); }
+                if std::mem::replace(&mut a.shown[place], a.frame) != a.frame { changed.push(src); }
                 a.until
             } else { continue };
             next = Some(next.map_or(until, |n| n.min(until)));
@@ -298,10 +321,29 @@ pub mod tests {
             m.draw(&mut g, &mut pm.as_mut(), Transform::identity(), &Src::File("media/a.gif".into()), [0., 0., 40., 20.]);
             seen.push(pm.pixel(20, 10).unwrap().red() > 200);
             std::thread::sleep(Duration::from_millis(40));
-            m.advance(&g, ["media/a.gif"].into_iter());
+            m.advance(&g, Place::Board, ["media/a.gif"].into_iter());
         }
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(seen, [true, false, true, false, true, false]);
+    }
+    #[test] fn panel_ve_tahta_birbirini_dondurmaz() {
+        let (g, mut m) = (Gfx::new(), Media::new(std::env::temp_dir()));
+        m.keep_web("web:a.gif".into(), gif());
+        let files = ["stickers/yildiz.svg", "web:a.gif"];
+        m.advance(&g, Place::Board, files.into_iter());
+        m.advance(&g, Place::Panel, files.into_iter());
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(m.advance(&g, Place::Board, files.into_iter()).0, files);
+            assert_eq!(m.advance(&g, Place::Panel, files.into_iter()).0, files);
+        }
+    }
+    #[test] fn dev_tuval_bildiren_gif_acilmaz() {
+        let mut bomb = gif();
+        bomb[6..10].fill(0xff);
+        let (g, mut m) = (Gfx::new(), Media::new(std::env::temp_dir()));
+        m.keep_web("web:b.gif".into(), bomb);
+        assert!(m.size(&g, "web:b.gif").is_none());
     }
     #[test] fn butun_stickerlar_cizilir() {
         let g = Gfx::new();

@@ -76,6 +76,8 @@ pub trait Host {
     /// Açıkken çizim katmanına yapılan tıklamalar alttaki programa gider.
     fn pass_through(&mut self, on: bool);
     fn focus(&mut self, win: Win);
+    /// Araç çubuğu gizliyken görev çubuğunda FatihX düğmesi gösterir; tıklanınca `Event::ShowBar` gelir.
+    fn taskbar(&mut self, on: bool);
     fn cursor(&mut self, win: Win, cursor: Cursor);
     fn mouse(&self) -> [f32; 2];
     fn capture(&mut self, area: Area) -> Result<Pixmap, String>;

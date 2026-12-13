@@ -44,7 +44,8 @@ const TURK_BAYRAGI: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match c { '<' => out += "&lt;", '>' => out += "&gt;", '&' => out += "&amp;", '\t' => out += "    ", c if c.is_control() => {} c => out.push(c) }
+        // U+FFFE ve U+FFFF XML'de geçersizdir; SVG'yi bozar.
+        match c { '\u{fffe}' | '\u{ffff}' => {} '<' => out += "&lt;", '>' => out += "&gt;", '&' => out += "&amp;", '\t' => out += "    ", c if c.is_control() => {} c => out.push(c) }
     }
     out
 }
@@ -70,7 +71,7 @@ impl Gfx {
         if self.runs.len() > 1500 { self.runs.clear(); }
         let [r, g, b] = color;
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><text xml:space="preserve" font-family="sans-serif" font-size="100" font-weight="{weight}" fill="rgb({r},{g},{b})">{}</text></svg>"#, escape(text));
-        let tree = self.svg(svg.as_bytes()).expect("sabit SVG kalıbı");
+        let tree = self.svg(svg.as_bytes()).or_else(|| self.svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#)).expect("boş SVG");
         let run = Rc::new(Run { w: width(tree.root()), tree });
         self.runs.insert(key, run.clone());
         run
@@ -166,6 +167,8 @@ mod tests {
         let mut g = Gfx::new();
         let (a, b) = (g.measure("Şeker", 20., REGULAR), g.measure("Şeker Ğ", 20., REGULAR));
         assert!(a > 20. && b > a + 10., "{a} {b}");
+        // XML'de yasak karakterler yazının kalanını yok etmez.
+        assert!((g.measure("Şe\u{fffe}ker\u{1}", 20., REGULAR) - a).abs() < 0.5);
         assert!(g.measure("a ", 20., REGULAR) > g.measure("a", 20., REGULAR) + 2.);
         let mut pm = Pixmap::new(200, 60).unwrap();
         g.text(&mut pm.as_mut(), Transform::identity(), "Şeker <&>", 5., 30., 30., BOLD, [255, 0, 0]);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Araç çubuğu, ayar panelleri, sayaç ve küçük yardımcı pencerelerin görünümü.
-use crate::{app::{App, Cmd, Info}, edit::Edit, geometry::*, gfx::*, media::{Media, STICKERS}, platform::Cursor, render::*, sites::Site, state::*, ui::*};
+use crate::{app::{App, Cmd, Info}, edit::Edit, geometry::*, gfx::*, media::{Media, STICKERS}, platform::Cursor, render::*, search::*, sites::Site, state::*, ui::*};
 use std::time::{Duration, Instant};
 use tiny_skia::*;
 
@@ -12,17 +12,19 @@ pub const COLORS: [Rgb; 24] = [
 const EMOJI: &str = "😀 😂 🤣 😊 😍 🥳 😎 🤩 🤔 🤯 😴 😢 😭 😡 😱 🥶 🤓 😇 🙃 😜 🤗 🫡 👍 👎 👏 🙌 🙏 💪 ✌️ 👌 👉 👆 👇 👈 ✋ 👀 🧠 ❤️ 💛 💚 💙 💜 🔥 ✨ ⭐ 🌟 💯 ✅ ❌ ❓ ❗ ⚠️ 💡 🎯 🏆 🥇 🥈 🥉 🎉 🎈 🎁 🎵 🎨 ⚽ 🏀 🏐 ♟️ 🎲 📚 📖 📝 ✏️ 📌 📎 📏 📐 🧮 🔬 🔭 🧪 🧲 ⚗️ 💻 🖨️ 📷 📅 ⏰ ⏳ 🔔 🔍 🔑 🔒 🌍 🗺️ 🧭 🏔️ 🌋 🌊 ☀️ 🌙 ☁️ 🌧️ ❄️ ⚡ 🌈 🌱 🌳 🌸 🍎 🍌 🍇 🍉 🍕 🍰 🐶 🐱 🐭 🐰 🦊 🐻 🐼 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🦉 🦋 🐝 🐢 🐍 🐬 🐳 🦈 🦕 🦖 🚗 🚌 🚲 ✈️ 🚀 ⛵ 🚂 🏠 🏫 🏥 🕌 🏰 🇹🇷 👩‍🏫 👨‍🏫 👩‍🎓 👨‍🎓 👩‍🔬 👨‍🚀 🤖 👻 👽 🎃";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab { Animated, Emoji, Search, Mine }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Field { Query, Link }
+pub enum Tab { Gif, Sticker, Emoji }
 
-pub struct PanelView { pub tab: Tab, pub scroll: f32, pub scroll_max: f32, pub scroll_area: Option<Box4>, pub query: Edit, pub link: Edit, pub focus: Option<Field>, pub hue: f32 }
+/// `wanted`: görünüp henüz inmemiş resimler. `playing`: görünen hareketliler. `size`: bırakılmamış boyut kaydırıcısı.
+pub struct PanelView {
+    pub tab: Tab, pub scroll: f32, pub scroll_max: f32, pub scroll_area: Option<Box4>, pub query: Edit, pub focus: bool, pub hue: f32,
+    pub wanted: Vec<Want>, pub playing: Vec<String>, pub size: Option<f32>,
+}
 impl Default for PanelView {
-    fn default() -> Self { PanelView { tab: Tab::Animated, scroll: 0., scroll_max: 0., scroll_area: None, query: Edit::default(), link: Edit::default(), focus: None, hue: 0. } }
+    fn default() -> Self { PanelView { tab: Tab::Gif, scroll: 0., scroll_max: 0., scroll_area: None, query: Edit::default(), focus: false, hue: 0., wanted: vec![], playing: vec![], size: None } }
 }
 impl PanelView {
     pub fn edit(&mut self) -> Option<&mut Edit> {
-        match self.focus? { Field::Query => Some(&mut self.query), Field::Link => Some(&mut self.link) }
+        self.focus.then_some(&mut self.query)
     }
 }
 
@@ -33,16 +35,17 @@ pub const BAR_W: f32 = 60.;
 pub const GRIP: f32 = 27.;
 const ROUND: Look = Look { on: false, danger: false, off: false, primary: false, bare: true, radius: 13. };
 
-pub fn bar_height(st: &State) -> f32 { if st.collapsed { 80. } else { 620. } }
+/// Çubuğun boyutu. `wide`: seçilen büyüklükte ekrana sığmadığı için iki sütun.
+pub fn bar_size(st: &State, wide: bool) -> [f32; 2] { if st.collapsed { [BAR_W, 80.] } else if wide { [BAR_W * 2. - 8., 344.] } else { [BAR_W, 664.] } }
 
-fn bar_panel(ui: &mut Ui, st: &State, y: f32, icon: &str, panel: Panel, tip: &'static str) {
-    let r = rect(7., y, 46., 42.);
+fn bar_panel(ui: &mut Ui, st: &State, x: f32, y: f32, icon: &str, panel: Panel, tip: &'static str) {
+    let r = rect(x + 7., y, 46., 42.);
     if st.panel == panel { ui.fill(r, 13., ui.th.hover); }
     let (c, clicked) = ui.plate(r, ROUND, tip);
     if panel == Panel::Color {
-        ui.fill(rect(15., y + 6., 30., 30.), 15., ui.th.line);
-        ui.fill(rect(17., y + 8., 26., 26.), 13., st.color);
-    } else { ui.icon(icon, 30., y + 21., 20., c); }
+        ui.fill(rect(x + 15., y + 6., 30., 30.), 15., ui.th.line);
+        ui.fill(rect(x + 17., y + 8., 26., 26.), 13., st.color);
+    } else { ui.icon(icon, x + 30., y + 21., 20., c); }
     if clicked { ui.act(move |a| a.toggle_panel(panel, y)); }
 }
 fn bar_command(ui: &mut Ui, r: Box4, icon: &str, off: bool, tip: &'static str, cmd: Cmd) {
@@ -52,10 +55,11 @@ fn bar_command(ui: &mut Ui, r: Box4, icon: &str, off: bool, tip: &'static str, c
     if clicked { ui.act(move |a| a.run(cmd)); }
 }
 
-pub fn bar(ui: &mut Ui, st: &State, info: &Info) {
+pub fn bar(ui: &mut Ui, st: &State, info: &Info, wide: bool) {
     let th = ui.th;
-    ui.surface(rect(0., 0., BAR_W, bar_height(st)), if st.collapsed { 18. } else { 20. });
-    ui.icon("grip", BAR_W / 2., 15., 20., th.muted);
+    let [w, h] = bar_size(st, wide);
+    ui.surface(rect(0., 0., w, h), if st.collapsed { 18. } else { 20. });
+    ui.icon("grip", w / 2., 15., 20., th.muted);
     let tools = [
         (Tool::Mouse, "mouse", Panel::Closed, "Fare: masaüstünü kullan (M, Ctrl+F9)"),
         (Tool::Pen, st.pen.name(), Panel::Pen, "Kalem (P). Ayarlar için tekrar bas"),
@@ -89,20 +93,20 @@ pub fn bar(ui: &mut Ui, st: &State, info: &Info) {
         }
         y += 44.;
     }
-    bar_panel(ui, st, y, "sticker", Panel::Sticker, "Sticker, GIF ve görsel");
-    ui.fill(rect(15., y + 48., 30., 1.), 0., th.line);
-    y += 55.;
-    bar_panel(ui, st, y, "", Panel::Color, "Renk");
+    bar_panel(ui, st, 0., y, "sticker", Panel::Sticker, "GIF, sticker ve görsel");
+    let (x, gap) = if wide { y = GRIP; (BAR_W - 8., 44.) } else { ui.fill(rect(15., y + 48., 30., 1.), 0., th.line); y += 55.; (0., 55.) };
+    bar_panel(ui, st, x, y, "", Panel::Color, "Renk");
     y += 44.;
-    bar_command(ui, rect(6., y, 23., 36.), "undo", !info.can_undo, "Geri al (Ctrl+Z)", Cmd::Undo);
-    bar_command(ui, rect(31., y, 23., 36.), "redo", !info.can_redo, "Yinele (Ctrl+Y)", Cmd::Redo);
+    bar_command(ui, rect(x + 6., y, 23., 36.), "undo", !info.can_undo, "Geri al (Ctrl+Z)", Cmd::Undo);
+    bar_command(ui, rect(x + 31., y, 23., 36.), "redo", !info.can_redo, "Yinele (Ctrl+Y)", Cmd::Redo);
     y += 38.;
-    bar_command(ui, rect(7., y, 46., 42.), "trash", !info.has_content, "Sayfayı temizle (Ctrl+F10)", Cmd::Clear);
-    ui.fill(rect(15., y + 48., 30., 1.), 0., th.line);
-    y += 55.;
-    bar_panel(ui, st, y, "board", Panel::Board, "Tahta ve sayfalar");
-    bar_panel(ui, st, y + 44., "tools", Panel::Tools, "Araçlar ve ayarlar");
-    bar_command(ui, rect(7., y + 88., 46., 42.), "collapse", false, "Küçült", Cmd::Collapse);
+    bar_command(ui, rect(x + 7., y, 46., 42.), "trash", !info.can_clear, "Sayfayı temizle (Ctrl+F10)", Cmd::Clear);
+    if !wide { ui.fill(rect(15., y + 48., 30., 1.), 0., th.line); }
+    y += gap;
+    bar_panel(ui, st, x, y, "board", Panel::Board, "Tahta ve sayfalar");
+    bar_panel(ui, st, x, y + 44., "tools", Panel::Tools, "Araçlar");
+    bar_panel(ui, st, x, y + 88., "settings", Panel::Settings, "Ayarlar");
+    bar_command(ui, rect(x + 7., y + 132., 46., 42.), "collapse", false, "Küçült", Cmd::Collapse);
 }
 
 // ---- Ayar paneli ----------------------------------------------------------
@@ -111,7 +115,7 @@ pub const PANEL_W: f32 = 324.;
 const X: f32 = 14.;
 const W: f32 = PANEL_W - 28.;
 const GAP: f32 = 14.;
-const LIST_H: f32 = 330.;
+const LIST_H: f32 = 340.;
 
 fn cells(n: usize, cols: usize, y: f32, h: Option<f32>) -> impl Iterator<Item = Box4> {
     let w = (W - 6. * (cols - 1) as f32) / cols as f32;
@@ -190,16 +194,101 @@ fn toggle(ui: &mut Ui, y: &mut f32, icon: &str, label: &str, on: bool, f: impl F
     *y += 42.;
 }
 
-/// Sticker, emoji ve kullanıcının görselleri: kaydırılan ızgara.
-fn sticker_list(ui: &mut Ui, st: &State, p: &mut PanelView, media: &mut Media, y: f32) {
-    let th = ui.th;
-    let area = rect(X, y, W, LIST_H);
-    let (cols, n) = match p.tab { Tab::Animated => (4, STICKERS.len()), Tab::Emoji => (8, EMOJI.split(' ').count()), _ => (3, st.library.len()) };
-    let cell = (W - 6. * (cols - 1) as f32) / cols as f32 + 6.;
-    p.scroll_max = (n.div_ceil(cols) as f32 * cell - 6. - LIST_H).max(0.);
+/// Listenin kaydırma durumunu içeriğinin yüksekliğine göre ayarlar; ilk satırın yerini döner.
+fn scroll_to_fit(ui: &mut Ui, p: &mut PanelView, area: Box4, content: f32) -> f32 {
+    let h = area[3] - area[1];
+    p.scroll_max = (content - h).max(0.);
     p.scroll = p.scroll.clamp(0., p.scroll_max);
     p.scroll_area = Some(area);
-    let (tab, top) = (p.tab, y - p.scroll);
+    if p.scroll_max > 0. {
+        let bar = (h * h / (p.scroll_max + h)).max(24.);
+        ui.fill(rect(PANEL_W - 9., area[1] + p.scroll / p.scroll_max * (h - bar), 4., bar), 2., ui.th.line);
+    }
+    area[1] - p.scroll
+}
+
+/// Konular: ilk ikisi kullanıcının ekledikleri ve öne çıkanlar.
+fn topic_list(ui: &mut Ui, st: &State, p: &mut PanelView, media: &mut Media, area: Box4) {
+    let all: Vec<Box4> = cells(TOPICS.len() + 2, 2, 0., Some(74.)).collect();
+    let top = scroll_to_fit(ui, p, area, all.last().map_or(0., |r| r[3]));
+    let (wanted, mine) = (&mut p.wanted, st.library.first().cloned());
+    ui.region(area, |ui| {
+        for (i, r) in all.iter().enumerate().map(|(i, r)| (i, [r[0], r[1] + top, r[2], r[3] + top])).filter(|(_, r)| r[3] > area[1] && r[1] < area[3]) {
+            let (over, clicked) = ui.touch(r, "");
+            let tint = [[0x4f, 0x46, 0xc8], [0x1f, 0x5f, 0x4d], [0x2b, 0x4a, 0x6b], [0x6b, 0x3f, 0x55], [0x5c, 0x4c, 0x2a], [0x3d, 0x4f, 0x36]];
+            ui.fill(r, 8., if i == 0 { tint[0] } else { tint[1 + (i - 1) % 5] });
+            let src = match i { 0 => mine.clone(), 1 => None, _ => Some(cover_src(i - 2)) };
+            match src {
+                Some(s) if i == 0 || media.has_web(&s) => if let Some(pic) = media.frame(ui.g, &s) { ui.picture(r, 8., pic); },
+                Some(_) => wanted.push(Want::Cover(i - 2)),
+                None => {}
+            }
+            // Yazının okunması için resim karartılır; ilk kutu mor kalır.
+            let (shade, alpha) = if i == 0 { (tint[0], 0.72) } else { ([0; 3], 0.5) };
+            fill(&mut ui.pm.as_mut(), ui.ts, r, 8., shade, if over { alpha - 0.18 } else { alpha });
+            let (label, icon) = match i { 0 => ("Eklediklerim", "heart"), 1 => ("Öne çıkanlar", "trend"), _ => (TOPICS[i - 2], "") };
+            if icon.is_empty() { ui.centered(label, r, 14., SEMI, [255; 3]); } else {
+                let (w, cy) = (ui.g.measure(label, 14., SEMI) + 26., (r[1] + r[3]) / 2.);
+                let x = (r[0] + r[2] - w) / 2.;
+                ui.icon(icon, x + 9., cy, 18., [255; 3]);
+                ui.text(label, x + 26., cy, 14., SEMI, [255; 3]);
+            }
+            if clicked { ui.act(move |a| match i { 0 => { a.search.view = View::Mine; a.panel.scroll = 0.; } 1 => a.show_trending(), _ => a.show_topic(TOPICS[i - 2]) }); }
+        }
+    });
+}
+
+/// Bu derlemede sitenin kendisini açan pencere var mı.
+const HAS_WINDOW: bool = cfg!(any(not(windows), feature = "gif"));
+/// Arama sonuçları: özgün oranlarıyla iki sütun.
+fn result_list(ui: &mut Ui, s: &Search, p: &mut PanelView, media: &mut Media, area: Box4) {
+    let th = ui.th;
+    let w = (W - 6.) / 2.;
+    let mut ends = [0f32; 2];
+    let boxes: Vec<Box4> = s.list.iter().map(|f| {
+        let (col, h) = ((ends[1] < ends[0]) as usize, (w * f.h / f.w).clamp(48., 240.));
+        let r = rect(X + col as f32 * (w + 6.), ends[col], w, h);
+        ends[col] += h + 6.;
+        r
+    }).collect();
+    let end = ends[0].max(ends[1]);
+    let top = scroll_to_fit(ui, p, area, if s.load == Load::Done && HAS_WINDOW { end + 42. } else { end - 6. });
+    let (wanted, playing) = (&mut p.wanted, &mut p.playing);
+    ui.region(area, |ui| {
+        for (f, r) in s.list.iter().zip(&boxes) {
+            let r = [r[0], r[1] + top, r[2], r[3] + top];
+            if r[3] < area[1] || r[1] > area[3] { continue; }
+            let (over, clicked) = ui.touch(r, "");
+            let src = preview_src(&f.preview);
+            ui.fill(r, 8., th.raised);
+            if media.has_web(&src) {
+                if let Some(pic) = media.frame(ui.g, &src) { ui.picture(r, 8., pic); }
+                playing.push(src);
+            } else { wanted.push(Want::Preview(f.preview.clone())); }
+            if over { ui.frame(r, 8., 3., th.accent); }
+            if clicked { let url = f.full.clone(); ui.act(move |a| a.fetch(url, "GIF ekleniyor…")); }
+        }
+        if s.load == Load::Done && HAS_WINDOW && ui.button(rect(X, top + end, W, 42.), "external", "Devamını sitede gör", Look::default(), false) { ui.act(|a| a.open_site()); }
+    });
+    let mid = (area[1] + area[3]) / 2.;
+    match &s.load {
+        Load::Waiting => ui.centered("Aranıyor…", rect(X, mid - 10., W, 20.), 13., REGULAR, th.muted),
+        Load::Failed(why) => {
+            ui.note(why, X, mid - 40., W);
+            if HAS_WINDOW && ui.button(rect(X, mid, W, 42.), "external", "Sitede ara", Look::default(), false) { ui.act(|a| a.open_site()); }
+        }
+        Load::Done => {}
+    }
+}
+
+/// Hazır sticker'lar, emoji ve kullanıcının görselleri: kaydırılan ızgara.
+fn sticker_list(ui: &mut Ui, st: &State, p: &mut PanelView, media: &mut Media, area: Box4) {
+    let (th, y) = (ui.th, area[1]);
+    let tab = p.tab;
+    let (cols, n) = match tab { Tab::Sticker => (4, STICKERS.len()), Tab::Emoji => (8, EMOJI.split(' ').count()), Tab::Gif => (3, st.library.len()) };
+    let cell = (W - 6. * (cols - 1) as f32) / cols as f32 + 6.;
+    let top = scroll_to_fit(ui, p, area, n.div_ceil(cols) as f32 * cell - 6.);
+    let playing = &mut p.playing;
     let visible = move |r: &Box4| r[3] > area[1] && r[1] < area[3];
     ui.region(area, |ui| {
         if tab == Tab::Emoji {
@@ -212,14 +301,15 @@ fn sticker_list(ui: &mut Ui, st: &State, p: &mut PanelView, media: &mut Media, y
             return;
         }
         for (i, r) in cells(n, cols, top, None).enumerate().filter(|x| visible(&x.1)) {
-            let src = if tab == Tab::Animated { format!("stickers/{}.svg", STICKERS[i].0) } else { st.library[i].clone() };
+            let src = if tab == Tab::Sticker { format!("stickers/{}.svg", STICKERS[i].0) } else { st.library[i].clone() };
+            playing.push(src.clone());
             let (_, clicked) = ui.plate(r, Look::default(), "");
             if let Some((w, h)) = media.size(ui.g, &src) {
                 let s = ((r[2] - r[0] - 12.) / w).min((r[3] - r[1] - 12.) / h) / 2.;
                 let (cx, cy) = ((r[0] + r[2]) / 2., (r[1] + r[3]) / 2.);
                 media.draw(ui.g, &mut ui.pm.as_mut(), ui.ts, &Src::File(src.clone()), [cx - w * s, cy - h * s, cx + w * s, cy + h * s]);
             }
-            if tab == Tab::Mine {
+            if tab == Tab::Gif {
                 let cross = rect(r[2] - 30., r[1] + 4., 26., 26.);
                 let (_, remove) = ui.touch(cross, "");
                 ui.fill(cross, 13., th.surface);
@@ -232,23 +322,21 @@ fn sticker_list(ui: &mut Ui, st: &State, p: &mut PanelView, media: &mut Media, y
             if clicked { ui.act(move |a| a.add_media(Src::File(src), None)); }
         }
     });
-    if tab == Tab::Mine && n == 0 {
+    if tab == Tab::Gif && n == 0 {
         ui.centered("GIF, PNG, JPG, WebP veya SVG ekle.", rect(X, y + 130., W, 20.), 13., REGULAR, th.muted);
         ui.centered("Eklediklerin burada saklanır.", rect(X, y + 152., W, 20.), 13., REGULAR, th.muted);
-    }
-    if p.scroll_max > 0. {
-        let h = LIST_H * LIST_H / (p.scroll_max + LIST_H);
-        ui.fill(rect(PANEL_W - 9., y + p.scroll / p.scroll_max * (LIST_H - h), 4., h), 2., th.line);
     }
 }
 
 /// Paneli çizer ve gereken yüksekliği döner.
-pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mut Media, height: f32) -> f32 {
+pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, s: &Search, media: &mut Media, height: f32) -> f32 {
+    p.wanted.clear();
+    p.playing.clear();
     let th = ui.th;
     ui.surface(rect(0., 0., PANEL_W, height), 20.);
     let title = match st.panel {
-        Panel::Pen => "Kalem", Panel::Color => "Renk", Panel::Eraser => "Silgi", Panel::Shape => "Şekiller", Panel::Text => "Yazı", Panel::Sticker => "Sticker ve GIF",
-        Panel::Board => "Tahta", Panel::Tools => "Araçlar", Panel::AskQuit => "FatihX kapatılsın mı?", Panel::AskOpen => "Dosya açılsın mı?", Panel::Closed => "",
+        Panel::Pen => "Kalem", Panel::Color => "Renk", Panel::Eraser => "Silgi", Panel::Shape => "Şekiller", Panel::Text => "Yazı", Panel::Sticker => "",
+        Panel::Board => "Tahta", Panel::Tools => "Araçlar", Panel::Settings => "Ayarlar", Panel::AskQuit => "FatihX kapatılsın mı?", Panel::AskOpen => "Dosya açılsın mı?", Panel::Closed => "",
     };
     ui.text(title, X, 27., 16., SEMI, th.text);
     if ui.button(rect(PANEL_W - 44., 10., 34., 34.), "close", "", Look { radius: 10., ..ROUND }, false) { ui.act(|a| a.open_panel(Panel::Closed, 0.)); }
@@ -256,7 +344,6 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mu
     p.scroll_area = None;
     let on = |on: bool| Look { on, ..Default::default() };
     let full = |y: f32| rect(X, y, W, 42.);
-    let primary = Look { primary: true, ..Default::default() };
     match st.panel {
         Panel::Pen => {
             for (r, (pen, label)) in cells(4, 4, y, Some(60.)).zip([(Pen::Pen, "Kalem"), (Pen::Brush, "Fırça"), (Pen::Marker, "Fosforlu"), (Pen::Laser, "Lazer")]) {
@@ -287,7 +374,7 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mu
             y += 42. + GAP;
             y += ui.note(if st.erase_objects { "Dokunduğun çizimi, yazıyı veya görseli tümüyle siler." } else { "Yalnızca dokunduğun yeri siler. Görsellere etki etmez." }, X, y, W) + GAP;
             size_slider(ui, &mut y, "Boyut", st.eraser_size, (10., 200.), |s| &mut s.eraser_size);
-            if ui.button(full(y), "trash", "Sayfayı temizle", Look { danger: true, off: !info.has_content, ..Default::default() }, false) { ui.act(|a| a.run(Cmd::Clear)); }
+            if ui.button(full(y), "trash", "Sayfayı temizle", Look { danger: true, off: !info.can_clear, ..Default::default() }, false) { ui.act(|a| a.run(Cmd::Clear)); }
             y += 42. + GAP;
         }
         Panel::Shape => {
@@ -313,34 +400,32 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mu
             y += ui.note("Ekrana dokun ve yaz. Düzenlemek için yazıya tekrar dokun, bitirmek için Esc.", X, y, W) + GAP;
         }
         Panel::Sticker => {
-            ui.fill(rect(X, y, W, 42.), 13., th.raised);
-            for (i, (tab, label)) in [(Tab::Animated, "Hareketli"), (Tab::Emoji, "Emoji"), (Tab::Search, "GIF ara"), (Tab::Mine, "Benim")].into_iter().enumerate() {
-                let r = rect(X + 4. + i as f32 * 72., y + 4., 72., 34.);
-                let (_, clicked) = ui.touch(r, "");
-                if p.tab == tab { ui.fill(r, 10., th.surface); }
-                ui.centered(label, r, 13., REGULAR, if p.tab == tab { th.text } else { th.muted });
+            for (i, (tab, label, w)) in [(Tab::Gif, "GIF", 58.), (Tab::Sticker, "Sticker", 78.), (Tab::Emoji, "Emoji", 70.)].into_iter().enumerate() {
+                let r = rect([X, X + 62., X + 144.][i], 10., w, 34.);
+                let (over, clicked) = ui.touch(r, "");
+                if p.tab == tab { ui.fill(r, 10., th.hover); } else if over { ui.fill(r, 10., th.raised); }
+                ui.centered(label, r, 14., SEMI, if p.tab == tab { th.text } else { th.muted });
                 if clicked { ui.act(move |a| a.show_tab(tab)); }
             }
-            y += 42. + GAP;
-            if p.tab == Tab::Search {
-                if let Some(at) = ui.field(rect(X, y, W - 70., 40.), &p.query, "kedi, alkış, aferin…", p.focus == Some(Field::Query)) { ui.act(move |a| a.focus_field(Field::Query, at)); }
-                if ui.button(rect(X + W - 64., y, 64., 40.), "", "Ara", primary, false) { ui.act(|a| a.search_gifs()); }
-                y += 50.;
-                for (r, (site, _, label)) in cells(3, 3, y, Some(42.)).zip(Site::ALL) {
-                    if ui.button(r, "", label, on(st.site == site), false) { ui.act(move |a| { a.st.site = site; a.settings_changed(); }); }
-                }
-                y += 52.;
-                y += ui.note("Site ayrı pencerede açılır. Beğendiğin GIF’e tıklayınca ekrana eklenir ve Benim sekmesinde saklanır.", X, y, W) + GAP;
-            } else {
-                sticker_list(ui, st, p, media, y);
-                y += LIST_H + GAP;
+            let mut list = rect(X, y, W, LIST_H + 52.);
+            if p.tab != Tab::Emoji {
+                let hint = format!("{}’de ara veya bağlantı yapıştır", st.site.label());
+                if let Some(at) = ui.field(rect(X, y, W, 42.), &p.query, &hint, p.focus) { ui.act(move |a| a.focus_field(at)); }
+                let home = s.view == View::Home && p.query.text.is_empty();
+                if home { ui.icon("search", X + 20., y + 21., 17., th.muted); }
+                else if ui.button(rect(X + 4., y + 4., 34., 34.), "left", "", Look { radius: 9., ..ROUND }, false) { ui.act(|a| a.search_home()); }
+                if !p.query.text.is_empty() && ui.button(rect(X + W - 38., y + 4., 34., 34.), "search", "", Look { primary: true, radius: 9., ..ROUND }, false) { ui.act(|a| a.submit_search()); }
+                list[1] += 52.;
             }
-            for (r, (icon, label, cmd)) in cells(2, 2, y, Some(42.)).zip([("addImage", "Dosyadan ekle", Cmd::ImportFiles), ("paste", "Panodan ekle", Cmd::Paste)]) {
+            match (p.tab, s.view) {
+                (Tab::Gif, View::Home) => topic_list(ui, st, p, media, list),
+                (Tab::Gif | Tab::Sticker, View::Results) => result_list(ui, s, p, media, list),
+                _ => sticker_list(ui, st, p, media, list),
+            }
+            y = list[3] + 10.;
+            for (r, (icon, label, cmd)) in cells(2, 2, y, Some(40.)).zip([("addImage", "Dosyadan ekle", Cmd::ImportFiles), ("paste", "Panodan ekle", Cmd::Paste)]) {
                 if ui.button(r, icon, label, Look::default(), false) { ui.act(move |a| a.run(cmd)); }
             }
-            y += 42. + GAP;
-            if let Some(at) = ui.field(rect(X, y, W - 70., 40.), &p.link, "GIF, görsel veya sayfa bağlantısı", p.focus == Some(Field::Link)) { ui.act(move |a| a.focus_field(Field::Link, at)); }
-            if ui.button(rect(X + W - 64., y, 64., 40.), "", "Ekle", primary, false) { ui.act(|a| a.submit_link()); }
             y += 40. + GAP;
         }
         Panel::Board => {
@@ -374,7 +459,7 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mu
             y += 42. + GAP;
         }
         Panel::Tools => {
-            let list = [("camera", "Ekran resmi", Cmd::Screenshot), ("snip", "Ekrandan kes", Cmd::Snip), ("pdf", "PDF yap", Cmd::ExportPdf), ("save", "Kaydet", Cmd::Save), ("open", "Dosya aç", Cmd::Open), ("hide", "Çubuğu gizle", Cmd::HideBar)];
+            let list = [("camera", "Ekran resmi", Cmd::Screenshot), ("snip", "Ekrandan kes", Cmd::Snip), ("pdf", "PDF yap", Cmd::ExportPdf), ("save", "Kaydet", Cmd::Save), ("open", "Dosya aç", Cmd::Open), ("addImage", "Görsel ekle", Cmd::ImportFiles)];
             for (r, (icon, label, cmd)) in cells(6, 3, y, Some(60.)).zip(list) {
                 if ui.button(r, icon, label, Look::default(), true) { ui.act(move |a| a.run(cmd)); }
             }
@@ -384,15 +469,32 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mu
             toggle(ui, &mut y, "curtain", "Perde", st.curtain, |a| a.set_curtain(!a.st.curtain));
             toggle(ui, &mut y, "timer", "Sayaç", st.timer, |a| a.set_timer(!a.st.timer));
             y += GAP;
+        }
+        Panel::Settings => {
             heading(ui, &mut y, "Görünüm");
             for (r, (light, label)) in cells(2, 2, y, Some(42.)).zip([(false, "Koyu"), (true, "Açık")]) {
                 if ui.button(r, "", label, on(st.light == light), false) { ui.act(move |a| { a.st.light = light; a.settings_changed(); a.repaint_all(); }); }
             }
-            y += 48.;
-            for (r, (scale, label)) in cells(3, 3, y, Some(42.)).zip([(1., "Normal"), (1.25, "Büyük"), (1.5, "Tahta")]) {
-                if ui.button(r, "", label, on(st.scale == scale), false) { ui.act(move |a| { a.st.scale = scale; a.settings_changed(); a.layout_bar(); }); }
+            y += 42. + GAP;
+            let now = (st.scale * 100.).round();
+            let shown = p.size.unwrap_or(now);
+            heading(ui, &mut y, "Boyut (%)");
+            // Panel parmağın altında büyüyüp kaymasın diye boyut, kaydırıcı bırakılınca uygulanır.
+            if let Some(v) = ui.slider(X, y - 4., W, shown, (50., 300.)) { p.size = Some((v / 5.).round() * 5.); }
+            if ui.inp.click { if let Some(v) = p.size.take() { ui.act(move |a| a.set_scale(v / 100.)); } }
+            y += 34.;
+            for (r, v) in cells(5, 5, y, Some(38.)).zip([50., 100., 150., 200., 300.]) {
+                if ui.button(r, "", &format!("%{v}"), on(shown == v), false) { ui.act(move |a| a.set_scale(v / 100.)); }
+            }
+            y += 46.;
+            y += ui.note("%100, ekranın çözünürlüğüne göre seçilen boyuttur.", X, y, W) + GAP;
+            heading(ui, &mut y, "GIF kaynağı");
+            for (r, (site, _, label)) in cells(3, 3, y, Some(42.)).zip(Site::ALL) {
+                if ui.button(r, "", label, on(st.site == site), false) { ui.act(move |a| { a.st.site = site; a.settings_changed(); a.run_search(); }); }
             }
             y += 42. + GAP;
+            if ui.button(full(y), "hide", "Çubuğu gizle", Look::default(), false) { ui.act(|a| a.run(Cmd::HideBar)); }
+            y += 48.;
             if ui.button(full(y), "power", "FatihX’i kapat", Look { danger: true, ..Default::default() }, false) { ui.act(|a| a.run(Cmd::Quit)); }
             y += 42. + GAP - 4.;
             ui.text("Özgür yazılım, GPLv3. Garantisizdir.", X, y + 9., 12., REGULAR, th.muted);
@@ -405,7 +507,7 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, media: &mu
         }
         Panel::AskQuit | Panel::AskOpen => {
             let quit = st.panel == Panel::AskQuit;
-            y += ui.note(if quit { "Çizimler kaydedilmedi. Araçlar menüsünden çalışmayı dosyaya kaydedebilirsin." } else { "Şu anki çizimlerin yerine seçtiğin dosya açılacak." }, X, y, W) + GAP;
+            y += ui.note(if quit { "Çizimler kaydedilmedi. Araçlar panelinden çalışmayı dosyaya kaydedebilirsin." } else { "Şu anki çizimlerin yerine seçtiğin dosya açılacak." }, X, y, W) + GAP;
             if ui.button(rect(X, y, 145., 42.), "", "Vazgeç", Look::default(), false) { ui.act(|a| a.open_panel(Panel::Closed, 0.)); }
             if ui.button(rect(X + 151., y, 145., 42.), "", if quit { "Kapat" } else { "Aç" }, Look { danger: true, ..Default::default() }, false) {
                 ui.act(move |a| if quit { a.quit = true } else { a.ask_open_file() });

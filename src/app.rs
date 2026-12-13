@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Uygulamanın gövdesi: pencereler, olay yönlendirme, dosya ve pano işlemleri.
-use crate::{board::*, edit::*, geometry::*, gfx::*, media::*, panels::*, pdf, platform::*, sites, state::*, ui::*};
+use crate::{board::*, edit::*, geometry::*, gfx::*, media::{self, sniff, Media, MAX_IMAGE}, panels::*, pdf, platform::*, search::{Search, Want}, sites, state::*, ui::*};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, rc::Rc, sync::mpsc::{channel, Receiver, Sender}, time::{Duration, Instant}};
@@ -11,12 +11,17 @@ pub enum Cmd { Undo, Redo, Clear, Collapse, ImportFiles, Paste, Screenshot, Snip
 
 /// Panellerin sayfalar hakkında bilmesi gerekenler.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub struct Info { pub bg: &'static str, pub page: usize, pub pages: usize, pub can_undo: bool, pub can_redo: bool, pub has_content: bool }
+pub struct Info { pub bg: &'static str, pub page: usize, pub pages: usize, pub can_undo: bool, pub can_redo: bool, pub can_clear: bool, pub has_content: bool }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Ask { Import, Pdf, Save, Open }
+pub enum Ask { Import, Pdf, Save, Open }
 /// Arka plandaki işlerin sonucu.
-enum Msg { Files(Ask, Option<Vec<PathBuf>>), Image(Result<Vec<u8>, String>), Gif(Result<Option<String>, String>) }
+pub enum Msg {
+    Files(Ask, Option<Vec<PathBuf>>), Image(Result<Vec<u8>, String>), Gif(Result<Option<String>, String>),
+    /// GIF sayfasından doğrudan alınan dosya; olmadıysa sayfa penceresi denenir.
+    Page(String, Result<Vec<u8>, String>),
+    Found(String, Result<Vec<sites::Found>, String>), Picture(Want, Result<Vec<u8>, String>),
+}
 
 /// Araç çubuğu, panel gibi küçük bir pencerenin durumu.
 #[derive(Default)]
@@ -34,27 +39,57 @@ struct Small {
     scrolling: Option<(f32, f32)>,
 }
 const SMALL: [Win; 5] = [Win::Bar, Win::Panel, Win::Timer, Win::Knob, Win::Tip];
-const MAX_PROJECT: u64 = 400 * 1024 * 1024;
+/// 32 bit programın kullanabildiği bellek sınırlıdır; büyük çalışma orada programı çökertirdi.
+const MAX_PROJECT: u64 = if cfg!(target_pointer_width = "32") { 150 } else { 400 } * 1024 * 1024;
+
+/// Dosyayı önce yanına yazıp sonra yerine geçirir: elektrik kesilse de eskisi ya da yenisi sağlam kalır.
+fn write_safely(file: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut name = file.as_os_str().to_owned();
+    name.push(".yeni");
+    let new = PathBuf::from(name);
+    let done = (|| { let mut f = std::fs::File::create(&new)?; f.write_all(data)?; f.sync_all()?; drop(f); std::fs::rename(&new, file) })();
+    if done.is_err() { let _ = std::fs::remove_file(&new); }
+    done
+}
+/// %100 boyutta arayüz ölçeği: 1080 satırlık ekran esas alınır; Windows'un büyütme ayarı daha yüksekse o geçerlidir.
+fn auto_scale(s: &Screen) -> f32 {
+    let fit = (s.area[2].min(s.area[3]) as f32 / 1080.).clamp(0.8, 4.);
+    if s.scale > 1. { fit.max(s.scale) } else { fit }
+}
 
 pub struct App {
     pub st: State,
     pub panel: PanelView,
     pub timer: Timer,
+    pub search: Search,
     pub quit: bool,
     pub host: Box<dyn Host>,
     pub g: Gfx,
     pub media: Media,
     pub board: Board,
-    dir: PathBuf,
+    pub dir: PathBuf,
     screen: Screen,
     small: HashMap<u8, Small>,
     info: Info,
     /// Dosya seçme veya GIF penceresi açık: FatihX pencereleri geçici olarak gizlidir.
     busy: bool,
     auto_gif: bool,
+    /// Süren görsel indirmeleri.
+    downloads: usize,
+    /// Çubuk iki sütun.
+    wide: bool,
+    /// Çubuk gizli; görev çubuğunda FatihX düğmesi duruyor.
+    parked: bool,
+    /// Son basış parmakla yapıldı; yazı kutusunda ekran klavyesi açılır.
+    touch: bool,
+    /// Basıştan önce panelin yazı kutusu etkindi.
+    refocus: bool,
     save_at: Option<Instant>,
     tip: Option<(Instant, &'static str, P)>,
     blink: bool,
+    /// Paneldeki hareketli listenin bir sonraki yenilenmesi.
+    list_at: Instant,
     clipboard: Option<arboard::Clipboard>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -65,21 +100,30 @@ impl App {
     pub fn new(host: Box<dyn Host>, waker: Waker, dir: PathBuf) -> App {
         let media_dir = dir.join("media");
         let _ = std::fs::create_dir_all(&media_dir);
-        let saved = std::fs::read(dir.join("ayarlar.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let mut st = State::load(&saved.unwrap_or(Value::Null));
-        st.library.retain(|s| media_dir.join(&s[6..]).exists());
-        // Listeden çıkarılmış görseller bir sonraki açılışta diskten de silinir.
-        for f in std::fs::read_dir(&media_dir).into_iter().flatten().flatten() {
-            if !st.library.iter().any(|s| f.file_name() == s[6..]) { let _ = std::fs::remove_file(f.path()); }
+        let file = dir.join("ayarlar.json");
+        let saved: Option<Value> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object);
+        let mut st = State::load(saved.as_ref().unwrap_or(&Value::Null));
+        let files = || std::fs::read_dir(&media_dir).into_iter().flatten().flatten();
+        if saved.is_some() {
+            st.library.retain(|s| media_dir.join(&s[6..]).exists());
+            // Listeden çıkarılmış görseller bir sonraki açılışta diskten de silinir.
+            for f in files() { if !st.library.iter().any(|s| f.file_name() == s[6..]) { let _ = std::fs::remove_file(f.path()); } }
+        } else {
+            // Ayarlar okunamadıysa dosya yedeklenir, görseller silinmez ve liste klasörden yeniden kurulur.
+            let _ = std::fs::copy(&file, dir.join("ayarlar.json.bak"));
+            let mut all: Vec<_> = files().map(|f| (f.metadata().and_then(|m| m.modified()).ok(), format!("media/{}", f.file_name().to_string_lossy()))).filter(|f| is_media_path(&f.1)).collect();
+            all.sort_by(|a, b| b.cmp(a));
+            st.library = all.into_iter().map(|f| f.1).collect();
         }
         let screen = Self::screen_for(&*host, st.bar_pos);
         let (tx, rx) = channel();
         let mut app = App {
-            st, panel: PanelView::default(), timer: Timer::default(), quit: false, host, g: Gfx::new(), media: Media::new(media_dir), board: Board::new(), dir, screen,
-            small: SMALL.iter().map(|w| (*w as u8, Small::default())).collect(), info: Info::default(), busy: false, auto_gif: false, save_at: None, tip: None, blink: false,
+            st, panel: PanelView::default(), timer: Timer::default(), search: Search::default(), quit: false, host, g: Gfx::new(), media: Media::new(media_dir), board: Board::new(), dir, screen,
+            small: SMALL.iter().map(|w| (*w as u8, Small::default())).collect(), info: Info::default(), busy: false, auto_gif: false, downloads: 0, wide: false, parked: false, touch: false, refocus: false, save_at: None, tip: None, blink: false, list_at: Instant::now(),
             clipboard: None, tx, rx, waker,
         };
         app.set_screen(screen);
+        app.board.ui = app.ui_scale() / screen.scale;
         app.host.place(Win::Overlay, screen.area);
         app.host.cursor(Win::Knob, Cursor::UpDown);
         app.update_input();
@@ -98,7 +142,7 @@ impl App {
         let p = self.board.page();
         Info {
             bg: p.bg, page: self.board.index, pages: self.board.pages.len(), can_undo: !p.undo.is_empty(), can_redo: !p.redo.is_empty(),
-            has_content: self.board.pages.iter().any(|p| !p.objects.is_empty()),
+            can_clear: !p.objects.is_empty(), has_content: self.board.pages.iter().any(|p| !p.objects.is_empty()),
         }
     }
     #[cfg(test)]
@@ -113,7 +157,7 @@ impl App {
     }
     pub fn save_settings(&mut self) {
         self.save_at = None;
-        let _ = std::fs::write(self.dir.join("ayarlar.json"), self.st.save().to_string());
+        let _ = write_safely(&self.dir.join("ayarlar.json"), self.st.save().to_string().as_bytes());
     }
     pub fn repaint_all(&mut self) { for s in self.small.values_mut() { s.stale = true; } }
     pub fn set_color(&mut self, c: Rgb) { self.restyle(|s| s.color = c); self.settings_changed(); }
@@ -143,9 +187,8 @@ impl App {
     pub fn set_timer(&mut self, on: bool) {
         if on && !self.st.timer {
             self.timer = Timer::default();
-            let (k, work) = (self.small_scale(TIMER_H), self.screen.work);
-            let m = (24. * k) as i32;
-            self.put(Win::Timer, [work[0] + m, work[1] + m, (TIMER_W * k).ceil() as i32, (TIMER_H * k).ceil() as i32], k);
+            let work = self.screen.work;
+            self.place_timer([work[0] + 24, work[1] + 24]);
         }
         self.st.timer = on;
         self.repaint_all();
@@ -153,7 +196,8 @@ impl App {
     }
     pub fn toggle_panel(&mut self, p: Panel, y: f32) { let p = if self.st.panel == p { Panel::Closed } else { p }; self.open_panel(p, y); }
     pub fn open_panel(&mut self, p: Panel, y: f32) {
-        if p != self.st.panel { self.panel.scroll = 0.; self.panel.focus = None; }
+        let was = self.st.panel;
+        if p != was { self.panel.scroll = 0.; self.panel.size = None; self.blur(); }
         self.st.panel = p;
         self.st.panel_y = y;
         self.tip = None;
@@ -161,17 +205,52 @@ impl App {
         self.repaint_all();
         if p == Panel::Closed { self.hide(Win::Panel); self.forget_media(); }
     }
-    pub fn show_tab(&mut self, tab: Tab) { self.panel.tab = tab; self.panel.scroll = 0.; self.panel.focus = None; }
-    pub fn focus_field(&mut self, f: Field, at: usize) {
-        self.panel.focus = Some(f);
-        if let Some(e) = self.panel.edit() { e.caret = at; e.anchor = at; }
+    pub fn show_tab(&mut self, tab: Tab) {
+        self.panel.tab = tab;
+        self.panel.scroll = 0.;
+        self.blur();
+        if tab != Tab::Emoji { self.run_search(); }
+    }
+    pub fn focus_field(&mut self, at: usize) {
+        self.panel.focus = true;
+        (self.panel.query.caret, self.panel.query.anchor) = (at, at);
         self.host.focus(Win::Panel);
+        if self.touch { show_keyboard(); }
+    }
+    /// Yazı kutusundan çıkar ve klavyeyi çizim katmanına ya da alttaki programa geri verir.
+    fn blur(&mut self) -> bool {
+        let was = std::mem::take(&mut self.panel.focus);
+        if was { self.update_input(); self.win(Win::Panel).stale = true; }
+        was
     }
 
     // ---- Küçük pencereler ----
 
+    fn ui_scale(&self) -> f32 { auto_scale(&self.screen) * self.st.scale }
     /// Arayüz ölçeği; pencere ekrana sığmıyorsa küçültülür.
-    fn small_scale(&self, height: f32) -> f32 { (self.screen.scale * self.st.scale).min((self.screen.work[3] - 16) as f32 / height) }
+    fn small_scale(&self, [w, h]: [f32; 2]) -> f32 {
+        let work = self.screen.work;
+        self.ui_scale().min((work[3] - 16) as f32 / h).min((work[2] - 16) as f32 / w).max(0.25)
+    }
+    pub fn set_scale(&mut self, scale: f32) {
+        self.st.scale = scale.clamp(0.5, 3.);
+        self.mark_selection();
+        self.board.ui = self.ui_scale() / self.screen.scale;
+        self.board.mark_all();
+        self.settings_changed();
+        self.layout_bar();
+        if self.win(Win::Timer).shown { let a = self.win(Win::Timer).area; self.place_timer([a[0], a[1]]); }
+    }
+    /// Konumu çalışma alanının içine çeker.
+    fn inside(&self, [x, y]: [i32; 2], [w, h]: [i32; 2]) -> Area {
+        let work = self.screen.work;
+        [x.min(work[0] + work[2] - w).max(work[0]), y.min(work[1] + work[3] - h).max(work[1]), w, h]
+    }
+    fn place_timer(&mut self, at: [i32; 2]) {
+        let k = self.small_scale([TIMER_W, TIMER_H]);
+        let area = self.inside(at, [(TIMER_W * k).ceil() as i32, (TIMER_H * k).ceil() as i32]);
+        self.put(Win::Timer, area, k);
+    }
     fn put(&mut self, w: Win, area: Area, scale: f32) {
         let busy = self.busy;
         let s = self.win(w);
@@ -192,30 +271,38 @@ impl App {
         if std::mem::take(&mut s.shown) { s.inp = Input::default(); s.pointer = None; s.moving = None; self.host.show(w, false); }
     }
     pub fn layout_bar(&mut self) {
-        let h = bar_height(&self.st);
-        let (k, work) = (self.small_scale(h), self.screen.work);
-        let (w, h) = ((BAR_W * k).ceil() as i32, (h * k).ceil() as i32);
-        let [x, y] = self.st.bar_pos.unwrap_or([work[0] + work[2] - w - 16, work[1] + (work[3] - h) / 2]);
-        self.put(Win::Bar, [x.min(work[0] + work[2] - w).max(work[0]), y.min(work[1] + work[3] - h).max(work[1]), w, h], k);
+        if self.parked { return; }
+        let work = self.screen.work;
+        // Tek sütun ekrana sığmıyorsa çubuk küçültülmek yerine iki sütuna bölünür.
+        self.wide = bar_size(&self.st, false)[1] * self.ui_scale() > (work[3] - 16) as f32 && work[3] > 400;
+        let size = bar_size(&self.st, self.wide);
+        let k = self.small_scale(size);
+        let [w, h] = size.map(|v| (v * k).ceil() as i32);
+        let old = self.win(Win::Bar).area;
+        // Boyut değişince sağ yarıdaki çubuk sağ kenarından tutulur.
+        if let Some(p) = &mut self.st.bar_pos { if old[2] > 0 && old[2] != w && old[0] + old[2] / 2 > work[0] + work[2] / 2 { p[0] += old[2] - w; } }
+        let at = self.st.bar_pos.unwrap_or([work[0] + work[2] - w - 16, work[1] + (work[3] - h) / 2]);
+        let area = self.inside(at, [w, h]);
+        self.put(Win::Bar, area, k);
         self.repaint_all();
     }
     fn layout_knob(&mut self) {
         if !self.st.curtain { return self.hide(Win::Knob); }
-        let (k, a) = (self.screen.scale, self.screen.area);
+        let (k, a) = (self.small_scale([KNOB_W, KNOB_H * 4.]), self.screen.area);
         let (w, h) = ((KNOB_W * k) as i32, (KNOB_H * k) as i32);
-        self.put(Win::Knob, [a[0] + (a[2] - w) / 2, a[1] + ((self.board.curtain_h + 3.) * k) as i32 - h / 2, w, h], k);
+        self.put(Win::Knob, [a[0] + (a[2] - w) / 2, a[1] + ((self.board.curtain_h + 3.) * self.screen.scale) as i32 - h / 2, w, h], k);
     }
     /// Pencereyi bir kez çalıştırır: görüntüsü, yapılacaklar ve istenen yükseklik.
     fn view(&mut self, w: Win, inp: Input) -> (Pixmap, Vec<Act>, Vec<(Box4, &'static str)>, f32) {
         let (info, tip_text) = (self.info(), self.tip.map_or("", |t| t.1));
-        let App { st, panel, timer, g, media, small, blink, .. } = self;
+        let App { st, panel, timer, g, media, small, blink, search, wide, .. } = self;
         let s = &small[&(w as u8)];
         let (lw, lh) = (s.area[2] as f32 / s.scale, s.area[3] as f32 / s.scale);
         let mut ui = Ui::new(g, if st.light { LIGHT } else { DARK }, inp, s.scale, lw - 0.01, lh - 0.01);
         let mut height = lh;
         match w {
-            Win::Bar => bar(&mut ui, st, &info),
-            Win::Panel => height = crate::panels::panel(&mut ui, st, &info, panel, media, lh),
+            Win::Bar => bar(&mut ui, st, &info, *wide),
+            Win::Panel => height = crate::panels::panel(&mut ui, st, &info, panel, search, media, lh),
             Win::Timer => crate::panels::timer(&mut ui, timer, *blink),
             Win::Knob => knob(&mut ui),
             Win::Tip => crate::panels::tip(&mut ui, tip_text, lw),
@@ -229,7 +316,7 @@ impl App {
         let (mut pic, _, mut spots, height) = self.view(w, inp);
         if w == Win::Panel {
             // Panelin boyu içeriğine göre belirlenir.
-            let k = self.small_scale(height);
+            let k = self.small_scale([PANEL_W, height]);
             let size = [(PANEL_W * k).ceil() as i32, (height * k).ceil() as i32];
             let area = self.panel_area(size);
             let s = self.win(w);
@@ -251,7 +338,7 @@ impl App {
         let left = bar[0] - w - 8;
         let x = if left >= work[0] { left } else { bar[0] + bar[2] + 8 };
         let y = bar[1] + ((self.st.panel_y - 30.) * k) as i32;
-        [x, y.min(work[1] + work[3] - h - 4).max(work[1] + 4), w, h]
+        self.inside([x, y], [w, h])
     }
     fn interact(&mut self, w: Win, click: bool) {
         let inp = Input { click, ..self.win(w).inp };
@@ -266,6 +353,7 @@ impl App {
         match e.phase {
             Phase::Down(button) => {
                 self.tip = None;
+                self.touch = e.touch;
                 self.hide(Win::Tip);
                 let grip = match e.win { Win::Bar => p[1] < GRIP, Win::Timer => p[1] < 44. && p[0] < 280., Win::Knob => true, _ => false };
                 let s = self.win(e.win);
@@ -273,7 +361,8 @@ impl App {
                 if grip { s.moving = Some([e.screen[0] - area[0] as f32, e.screen[1] - area[1] as f32]); return; }
                 s.inp = Input { pos: Some(p), press: Some(p), click: false };
                 if button != Button::Left { s.inp.press = None; }
-                if e.win == Win::Panel && self.panel.focus.take().is_some() { self.win(Win::Panel).stale = true; }
+                // Kutunun dışına basınca yazma biter; kutuya basıldıysa bırakınca yeniden başlar.
+                if e.win == Win::Panel { self.refocus = std::mem::take(&mut self.panel.focus); }
                 self.interact(e.win, false);
             }
             Phase::Move => {
@@ -308,6 +397,7 @@ impl App {
                 s.scrolling = None;
                 let click = s.inp.press.is_some();
                 if click { s.inp.pos = Some(p); self.interact(e.win, true); }
+                if std::mem::take(&mut self.refocus) && !self.panel.focus { self.update_input(); }
                 let s = self.win(e.win);
                 s.inp = Input { pos: (!e.touch).then_some(p), ..Default::default() };
                 s.stale = true;
@@ -344,7 +434,9 @@ impl App {
         self.finish_note();
         self.host.place(Win::Overlay, s.area);
         self.set_screen(s);
+        self.board.ui = self.ui_scale() / s.scale;
         self.layout_knob();
+        if self.win(Win::Timer).shown { let a = self.win(Win::Timer).area; self.place_timer([a[0], a[1]]); }
     }
 
     // ---- Olaylar ----
@@ -365,30 +457,39 @@ impl App {
             Event::Wheel { .. } => {}
             Event::Key { key, ctrl, shift, alt } => self.key(key, ctrl, shift, alt),
             Event::Text(t) => {
-                if let Some(e) = self.panel.edit() { e.insert(&t); self.win(Win::Panel).stale = true; }
+                if let Some(e) = self.panel.edit() { e.insert(&t); self.query_changed(); }
                 else if self.board.note.is_some() { self.edit_note(|e| { e.insert(&t); Outcome::Changed }); }
             }
             Event::Files(files) => { let r = self.store_files(&files); self.place_all(r); }
             Event::ToggleMouse => { let t = if self.st.tool == Tool::Mouse { self.st.last_tool } else { Tool::Mouse }; self.set_tool(t); }
             Event::Clear => self.clear_page(),
             Event::Screenshot => self.run(Cmd::Screenshot),
-            Event::ShowBar => self.layout_bar(),
+            Event::ShowBar => self.unpark(),
             Event::Quit => self.run(Cmd::Quit),
             Event::Display => { let s = Self::screen_for(&*self.host, self.st.bar_pos); self.use_screen(s); self.layout_bar(); }
         }
+    }
+    fn query_changed(&mut self) {
+        self.search.typed = Some(Instant::now() + Duration::from_millis(700));
+        self.win(Win::Panel).stale = true;
+    }
+    fn unpark(&mut self) {
+        if std::mem::take(&mut self.parked) { self.host.taskbar(false); }
+        self.layout_bar();
     }
     fn outcome(&mut self, o: Outcome) {
         match o {
             Outcome::Copy(s) => { let _ = self.clip().map(|c| c.set_text(s)); }
             Outcome::Paste => if let Some(t) = self.clip().and_then(|c| c.get_text().ok()) { self.event(Event::Text(t)); },
-            Outcome::Submit => match self.panel.focus { Some(Field::Query) => self.search_gifs(), Some(Field::Link) => self.submit_link(), None => {} },
+            Outcome::Submit => self.submit_search(),
+            Outcome::Changed if self.panel.focus => self.query_changed(),
             _ => {}
         }
     }
     fn key(&mut self, key: Key, ctrl: bool, shift: bool, alt: bool) {
         if key == Key::Esc {
             if self.cancel_snip() {}
-            else if self.panel.focus.take().is_some() { self.win(Win::Panel).stale = true; }
+            else if self.blur() {}
             else if self.board.note.is_some() { self.finish_note(); }
             else if self.st.spot || self.st.curtain { self.set_spot(false); self.set_curtain(false); }
             else if self.st.panel != Panel::Closed { self.open_panel(Panel::Closed, 0.); }
@@ -443,12 +544,14 @@ impl App {
                 self.open_panel(Panel::Closed, 0.);
                 self.set_tool(Tool::Mouse);
                 self.hide(Win::Bar);
-                self.toast("Geri getirmek için FatihX’i yeniden aç");
+                self.parked = true;
+                self.host.taskbar(true);
+                self.toast("Geri getirmek için görev çubuğundaki FatihX’e tıkla");
             }
             Cmd::Quit => {
                 self.finish_note();
                 if !self.info().has_content { self.quit = true; return; }
-                self.layout_bar();
+                self.unpark();
                 self.open_panel(Panel::AskQuit, 200.);
                 self.show_panel();
             }
@@ -456,7 +559,7 @@ impl App {
     }
     fn show_panel(&mut self) {
         if self.st.panel == Panel::Closed || self.win(Win::Panel).shown { return; }
-        let k = self.small_scale(700.);
+        let k = self.small_scale([PANEL_W, 700.]);
         let area = self.panel_area([(PANEL_W * k).ceil() as i32, (700. * k) as i32]);
         let busy = self.busy;
         let s = self.win(Win::Panel);
@@ -472,6 +575,7 @@ impl App {
         let mut wait = self.board_tick(now);
         let mut soon = |d: Duration| wait = Some(wait.map_or(d, |w: Duration| w.min(d)));
         if let Some(at) = self.save_at { if at <= now { self.save_settings(); } else { soon(at - now); } }
+        if let Some(d) = self.search_tick(now) { soon(d); }
         if self.st.spot && self.st.tool == Tool::Mouse {
             // Tıklamalar alttaki programa gittiği için farenin yeri sorularak izlenir.
             let (m, a) = (self.host.mouse(), self.screen);
@@ -492,20 +596,27 @@ impl App {
                 let k = self.win(Win::Bar).scale;
                 let (w, h) = (((self.g.measure(text, 12.5, REGULAR) + 24.) * k).ceil() as i32, (30. * k).ceil() as i32);
                 let x = if bar[0] - w - 8 >= work[0] { bar[0] - w - 8 } else { bar[0] + bar[2] + 8 };
-                self.put(Win::Tip, [x, bar[1] + (p[1] * k) as i32 - h / 2, w, h], k);
+                let area = self.inside([x, bar[1] + (p[1] * k) as i32 - h / 2], [w, h]);
+                self.put(Win::Tip, area, k);
             }
         }
-        if self.st.panel == Panel::Sticker && self.win(Win::Panel).shown && matches!(self.panel.tab, Tab::Animated | Tab::Mine) {
+        if self.st.panel == Panel::Sticker && self.win(Win::Panel).shown && !self.panel.playing.is_empty() {
             // Liste, eski bilgisayarı yormamak için tahtadan daha seyrek yenilenir.
-            let files: Vec<String> = if self.panel.tab == Tab::Mine { self.st.library.iter().take(60).cloned().collect() } else { vec!["stickers/yildiz.svg".into()] };
-            let (changed, next) = self.media.advance(&self.g, files.iter().map(String::as_str));
-            if !changed.is_empty() { self.win(Win::Panel).stale = true; }
-            if let Some(n) = next { soon(n.max(Duration::from_millis(66))); }
+            if now >= self.list_at {
+                self.list_at = now + Duration::from_millis(66);
+                let files = std::mem::take(&mut self.panel.playing);
+                let (changed, next) = self.media.advance(&self.g, media::Place::Panel, files.iter().map(String::as_str));
+                if !changed.is_empty() { self.win(Win::Panel).stale = true; }
+                if let Some(n) = next { self.list_at = now + n.max(Duration::from_millis(66)); }
+                self.panel.playing = files;
+            }
+            soon(self.list_at.saturating_duration_since(now));
         }
         let info = self.info();
         if info != self.info { self.info = info; self.repaint_all(); }
         self.show_panel();
         for w in SMALL { if self.win(w).shown && self.win(w).stale { self.paint(w); } }
+        self.load_pictures();
         self.flush_board();
         wait
     }
@@ -535,7 +646,7 @@ impl App {
         self.background(move || Msg::Files(what, file_dialog(ask)));
     }
     pub fn ask_open_file(&mut self) { self.ask(Ask::Open); }
-    fn background(&self, job: impl FnOnce() -> Msg + Send + 'static) {
+    pub fn background(&self, job: impl FnOnce() -> Msg + Send + 'static) {
         let (tx, waker) = (self.tx.clone(), self.waker.clone());
         std::thread::spawn(move || { let _ = tx.send(job()); waker(); });
     }
@@ -547,12 +658,15 @@ impl App {
                 let done = match what {
                     Ask::Import => { let r = self.store_files(&files); return self.place_all(r); }
                     Ask::Pdf => self.export_pdf(&files[0]).map(|_| "PDF kaydedildi"),
-                    Ask::Save => self.save_project(&files[0]).map(|_| "Çalışma kaydedildi"),
+                    Ask::Save => self.save_project(&files[0]).map(|n| if n == 0 { "Çalışma kaydedildi" } else { "Çalışma kaydedildi, ama bazı görsellerin dosyası bulunamadı" }),
                     Ask::Open => self.open_project(&files[0]).map(|_| ""),
                 };
                 match done { Ok("") => {} Ok(s) => self.toast(s), Err(e) => self.toast(&e) }
             }
-            Msg::Image(data) => { let r = data.and_then(|d| self.store(&d, true)).map(|s| vec![s]); self.place_all(r); }
+            Msg::Found(url, list) => self.found(url, list),
+            Msg::Picture(want, data) => self.picture(want, data),
+            Msg::Page(url, Err(_)) => { self.downloads -= 1; self.open_gifs(url, true); }
+            Msg::Image(data) | Msg::Page(_, data) => { self.downloads -= 1; let r = data.and_then(|d| self.store(&d, true)).map(|s| vec![s]); self.place_all(r); }
             Msg::Gif(picked) => {
                 self.set_busy(false);
                 let auto = std::mem::take(&mut self.auto_gif);
@@ -581,15 +695,30 @@ impl App {
         if to_library && !self.st.library.contains(&src) { self.st.library.insert(0, src.clone()); self.settings_changed(); }
         Ok(src)
     }
+    /// Açılanları döner; bazıları açılamadıysa bunu bildirir, hiçbiri açılmadıysa hata verir.
     fn store_files(&mut self, files: &[PathBuf]) -> Result<Vec<String>, String> {
-        files.iter().map(|f| {
-            if std::fs::metadata(f).is_ok_and(|m| m.len() > MAX_IMAGE as u64) { return Err("Görsel 40 MB sınırını aşıyor.".into()); }
-            let data = std::fs::read(f).map_err(|e| format!("Dosya okunamadı: {e}"))?;
-            self.store(&data, true)
-        }).collect()
+        let (mut good, mut bad) = (vec![], vec![]);
+        for f in files {
+            let one = if std::fs::metadata(f).is_ok_and(|m| m.len() > MAX_IMAGE as u64) { Err("Görsel 40 MB sınırını aşıyor.".into()) }
+                else { std::fs::read(f).map_err(|e| format!("Dosya okunamadı: {e}")).and_then(|d| self.store(&d, true)) };
+            match one { Ok(s) => good.push(s), Err(e) => bad.push(e) }
+        }
+        match bad.len() {
+            0 => {}
+            n if good.is_empty() => return Err(if n == 1 { bad.remove(0) } else { format!("{n} dosyanın hiçbiri eklenemedi.") }),
+            n => self.toast(&format!("{} görsel eklendi, {n} dosya açılamadı.", good.len())),
+        }
+        Ok(good)
     }
-    fn fetch(&mut self, url: String, note: &str) {
-        self.toast(note);
+    /// Yeni indirmeye yer var mı; art arda basmalar belleği doldurmasın.
+    fn may_download(&mut self, note: &str) -> bool {
+        let ok = self.downloads < 3;
+        self.toast(if ok { note } else { "Önce süren indirmelerin bitmesini bekle." });
+        self.downloads += ok as usize;
+        ok
+    }
+    pub fn fetch(&mut self, url: String, note: &str) {
+        if !self.may_download(note) { return; }
         self.background(move || Msg::Image((|| {
             let data = download(&url, MAX_IMAGE)?;
             if sniff(&data).is_some() { return Ok(data); }
@@ -598,17 +727,21 @@ impl App {
         })()));
     }
     /// Görsel ya da görselin durduğu sayfa adresini ekler.
-    fn import_url(&mut self, url: &str) -> Result<(), String> {
+    pub fn import_url(&mut self, url: &str) -> Result<(), String> {
         if !sites::is_web(url) { return Err("Yalnızca http ve https bağlantıları eklenebilir.".into()); }
-        if sites::is_gif_page(url) { self.open_gifs(url.into(), true); } else { self.fetch(url.into(), "Görsel indiriliyor…"); }
+        if !sites::is_gif_page(url) { self.fetch(url.into(), "Görsel indiriliyor…"); return Ok(()); }
+        if self.may_download("GIF ekleniyor…") {
+            let url = url.to_string();
+            self.background(move || {
+                let image = download(&url, MAX_IMAGE).map(|page| sites::preview_image(&String::from_utf8_lossy(&page), &url).filter(|i| sites::is_gif_media(i)));
+                let data = image.and_then(|i| download(&i.ok_or("Bu sayfada GIF bulunamadı.")?, MAX_IMAGE));
+                Msg::Page(url, data)
+            });
+        }
         Ok(())
     }
-    pub fn submit_link(&mut self) {
-        let url = std::mem::take(&mut self.panel.link).text;
-        if url.trim().is_empty() { return; }
-        if let Err(e) = self.import_url(url.trim()) { self.toast(&e); }
-    }
-    pub fn search_gifs(&mut self) { let url = sites::search_url(self.st.site, &self.panel.query.text); self.open_gifs(url, false); }
+    /// Son aramayı sitenin kendi sayfasında açar.
+    pub fn open_site(&mut self) { let url = self.search.url.clone(); self.open_gifs(url, false); }
     fn open_gifs(&mut self, url: String, auto: bool) {
         if self.busy { return; }
         self.open_panel(Panel::Closed, 0.);
@@ -640,6 +773,8 @@ impl App {
         self.finish_note();
         self.open_panel(Panel::Closed, 0.);
         self.flush_board();
+        self.tip = None;
+        self.hide(Win::Tip);
         let shown: Vec<Win> = [Win::Bar, Win::Knob].into_iter().filter(|w| self.win(*w).shown).collect();
         for w in &shown { self.host.show(*w, false); }
         std::thread::sleep(Duration::from_millis(180));
@@ -666,32 +801,41 @@ impl App {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92).encode(&rgb, width, height, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
             sheets.push(pdf::Sheet { jpeg, width, height });
         }
-        std::fs::write(file, pdf::build(&sheets)).map_err(|e| format!("PDF kaydedilemedi: {e}"))
+        write_safely(file, &pdf::build(&sheets)).map_err(|e| format!("PDF kaydedilemedi: {e}"))
     }
-    pub fn save_project(&mut self, file: &Path) -> Result<(), String> {
-        let mut media = serde_json::Map::new();
+    /// Diskten silinmiş görseller atlanır; kaç tane olduğunu döner.
+    pub fn save_project(&mut self, file: &Path) -> Result<usize, String> {
+        let (mut media, mut missing) = (serde_json::Map::new(), std::collections::HashSet::new());
         for o in self.board.pages.iter().flat_map(|p| &p.objects) {
             if let Kind::Media { src: Src::File(f), .. } = &o.kind {
                 if f.starts_with("media/") && !media.contains_key(f) {
-                    let data = std::fs::read(self.media.path(f)).map_err(|e| format!("Görsel okunamadı: {e}"))?;
-                    media.insert(f.clone(), BASE64_STANDARD.encode(data).into());
+                    match std::fs::read(self.media.path(f)) {
+                        Ok(data) => { media.insert(f.clone(), BASE64_STANDARD.encode(data).into()); }
+                        Err(_) => { missing.insert(f.clone()); }
+                    }
                 }
             }
         }
         let pages: Vec<Value> = self.board.pages.iter().map(|p| json!({ "bg": p.bg, "objects": p.objects.iter().map(|o| o.to_json()).collect::<Vec<_>>() })).collect();
         let text = json!({ "app": "FatihX", "version": 1, "pages": pages, "media": media }).to_string();
-        std::fs::write(file, text).map_err(|e| format!("Çalışma kaydedilemedi: {e}"))
+        if text.len() as u64 > MAX_PROJECT { return Err("Çalışma çok büyük. Birkaç GIF veya sayfa silip yeniden dene.".into()); }
+        write_safely(file, text.as_bytes()).map_err(|e| format!("Çalışma kaydedilemedi: {e}"))?;
+        Ok(missing.len())
     }
     pub fn open_project(&mut self, file: &Path) -> Result<(), String> {
         if std::fs::metadata(file).is_ok_and(|m| m.len() > MAX_PROJECT) { return Err("Dosya çok büyük.".into()); }
-        let data = std::fs::read(file).map_err(|e| format!("Dosya okunamadı: {e}"))?;
-        let project: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
+        let open = std::fs::File::open(file).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+        let mut project: Value = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, open)).unwrap_or(Value::Null);
+        let images = project["media"].take();
         let list = project["pages"].as_array().filter(|p| project["app"] == "FatihX" && !p.is_empty()).ok_or("Bu dosya geçerli bir FatihX çalışması değil.")?;
         // Görsel adları dosyadaki ada değil içeriğe göre yeniden üretilir.
-        let mut renamed = HashMap::new();
-        for (name, data) in project["media"].as_object().into_iter().flatten() {
-            let data = data.as_str().and_then(|s| BASE64_STANDARD.decode(s).ok()).ok_or("Dosyadaki bir görsel bozuk.")?;
-            renamed.insert(name.clone(), self.store(&data, false)?);
+        let (mut renamed, mut broken) = (HashMap::new(), 0);
+        if let Value::Object(images) = images {
+            // Her görselin metni işlendikçe bellekten düşer.
+            for (name, data) in images {
+                let data = data.as_str().and_then(|s| BASE64_STANDARD.decode(s).ok()).ok_or(());
+                match data.and_then(|d| self.store(&d, false).map_err(|_| ())) { Ok(src) => { renamed.insert(name, src); } Err(()) => broken += 1 }
+            }
         }
         let mut pages = vec![];
         for p in list {
@@ -705,6 +849,7 @@ impl App {
             pages.push(page);
         }
         self.load_pages(pages);
+        if broken > 0 { self.toast(&format!("Dosyadaki {broken} görsel açılamadı.")); }
         Ok(())
     }
 }

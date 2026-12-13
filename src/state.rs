@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool { Mouse, Pen, Eraser, Shape, Text, Select }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Panel { Closed, Pen, Color, Eraser, Shape, Text, Sticker, Board, Tools, AskQuit, AskOpen }
+pub enum Panel { Closed, Pen, Color, Eraser, Shape, Text, Sticker, Board, Tools, Settings, AskQuit, AskOpen }
 #[derive(Clone, Debug)]
 pub struct State {
     pub tool: Tool, pub last_tool: Tool,
@@ -17,6 +17,7 @@ pub struct State {
     pub text_size: f32, pub text_bold: bool,
     pub spot: bool, pub curtain: bool, pub timer: bool,
     pub panel: Panel, pub panel_y: f32, pub collapsed: bool,
+    /// `scale`: kullanıcının seçtiği büyüklük, 0.5-3. Çözünürlüğe göre bulunan boyutla çarpılır.
     pub light: bool, pub scale: f32, pub site: Site,
     /// Kullanıcının eklediği görseller, en yeni başta: "media/ad.uzantı".
     pub library: Vec<String>,
@@ -42,7 +43,7 @@ impl State {
         num("eraserSize", 10., 200., &mut s.eraser_size);
         num("shapeSize", 1., 30., &mut s.shape_size);
         num("textSize", 14., 160., &mut s.text_size);
-        num("scale", 1., 1.5, &mut s.scale);
+        num("scale", 0.5, 3., &mut s.scale);
         let yes = |k: &str, to: &mut bool| if let Some(b) = v[k].as_bool() { *to = b; };
         yes("fill", &mut s.fill);
         yes("dash", &mut s.dash);

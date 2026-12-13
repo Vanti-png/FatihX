@@ -155,6 +155,25 @@ pub fn shape_lines(kind: &str, a: P, b: P, size: f32) -> Vec<Line> {
     }
 }
 
+/// "İçini doldur" seçiliyken boyanan alanlar. Üç boyutlu şekillerde tek yüz değil, dış hattın tümü.
+pub fn shape_areas(kind: &str, a: P, b: P, size: f32) -> Vec<Vec<P>> {
+    let (x0, x1, y0, y1) = (a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1]));
+    let (w, h) = (x1 - x0, y1 - y0);
+    match kind {
+        "cube" => {
+            let d = w.min(h) * 0.28;
+            vec![vec![[x0, y0 + d], [x0 + d, y0], [x1, y0], [x1, y1 - d], [x1 - d, y1], [x0, y1]]]
+        }
+        "cylinder" => {
+            let (cx, ry) = ((x0 + x1) / 2., (h * 0.14).min(w * 0.25));
+            let mut p = arc(cx, y0 + ry, w / 2., ry, PI, TAU);
+            p.extend(arc(cx, y1 - ry, w / 2., ry, 0., PI));
+            vec![p]
+        }
+        _ => shape_lines(kind, a, b, size).into_iter().filter(|l| l.closed).map(|l| l.p).collect(),
+    }
+}
+
 /// Shift basılıyken çizgiler 15 derecelik adımlara, diğer şekiller kareye kilitlenir.
 pub fn constrain(kind: &str, a: P, b: P) -> P {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -175,12 +194,13 @@ pub fn segment_distance(p: P, a: P, b: P) -> f32 {
     (p[0] - a[0] - k * dx).hypot(p[1] - a[1] - k * dy)
 }
 fn near_line(p: P, n: usize, at: impl Fn(usize) -> P, closed: bool, r: f32) -> bool {
+    if n == 0 { return false; }
     if n == 1 { return dist(p, at(0)) <= r; }
     (1..n).any(|i| segment_distance(p, at(i - 1), at(i)) <= r) || (closed && segment_distance(p, at(n - 1), at(0)) <= r)
 }
 fn inside(p: P, pts: &[P]) -> bool {
+    let Some(mut j) = pts.len().checked_sub(1) else { return false };
     let mut hit = false;
-    let mut j = pts.len() - 1;
     for i in 0..pts.len() {
         let ([xi, yi], [xj, yj]) = (pts[i], pts[j]);
         if (yi > p[1]) != (yj > p[1]) && p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi { hit = !hit; }
@@ -242,8 +262,8 @@ impl Obj {
         if self.er.iter().any(|e| near_line(p, e.pts.len(), |i| e.pts[i], false, e.size / 2. - tol)) { return false; }
         match &self.kind {
             Kind::Stroke { pts, .. } => near_line(p, pts.len(), |i| [pts[i][0], pts[i][1]], false, self.size / 2. + tol),
-            Kind::Shape { kind, a, b, fill, .. } => shape_lines(kind, *a, *b, self.size).iter()
-                .any(|l| near_line(p, l.p.len(), |i| l.p[i], l.closed, self.size / 2. + tol) || (*fill && l.closed && inside(p, &l.p))),
+            Kind::Shape { kind, a, b, fill, .. } => shape_lines(kind, *a, *b, self.size).iter().any(|l| near_line(p, l.p.len(), |i| l.p[i], l.closed, self.size / 2. + tol))
+                || (*fill && shape_areas(kind, *a, *b, self.size).iter().any(|s| inside(p, s))),
             _ => true,
         }
     }
@@ -285,7 +305,8 @@ impl Obj {
     /// Dosyadan gelen nesneyi doğrular; yalnızca bilinen alanları alır.
     pub fn from_json(id: u64, o: &Value) -> Option<Obj> {
         let num = |v: &Value, max: f64| v.as_f64().filter(|n| n.is_finite() && n.abs() <= max).map(|n| n as f32);
-        let pos = |v: &Value, max: f64| num(v, max).filter(|n| *n > 0.);
+        // Sıfıra çok yakın boyutlar bölmelerde sonsuza gider; kabul edilir en küçük değere çekilir.
+        let pos = |v: &Value, min: f32, max: f64| num(v, max).filter(|n| *n > 0.).map(|n| n.max(min));
         let pt = |v: &Value| -> Option<[f32; 3]> {
             let a = v.as_array().filter(|a| a.len() == 2 || a.len() == 3)?;
             Some([num(&a[0], 1e5)?, num(&a[1], 1e5)?, match a.get(2) { Some(p) => num(p, 4.)?.max(0.), None => 1. }])
@@ -297,11 +318,11 @@ impl Obj {
         let yes = |v: &Value| v.as_bool() == Some(true);
         let rect = || -> Option<Box4> {
             let (x, y) = (num(&o["x"], 1e5)?, num(&o["y"], 1e5)?);
-            Some([x, y, x + pos(&o["w"], 1e5)?, y + pos(&o["h"], 1e5)?])
+            Some([x, y, x + pos(&o["w"], 0.5, 1e5)?, y + pos(&o["h"], 0.5, 1e5)?])
         };
         let media = o["type"] == "media";
         let color = if media { [0; 3] } else { parse_hex(o["color"].as_str()?)? };
-        let size = if media { 1. } else { pos(&o["size"], 1e4)? };
+        let size = if media { 1. } else { pos(&o["size"], 0.1, 1e4)? };
         let kind = match o["type"].as_str()? {
             "stroke" => Kind::Stroke { pen: Pen::parse(o["pen"].as_str()?).filter(|p| *p != Pen::Laser)?, pts: pts(&o["pts"])? },
             "shape" => Kind::Shape { kind: shape_name(o["kind"].as_str()?)?, a: flat(pt(&o["a"])?), b: flat(pt(&o["b"])?), fill: yes(&o["fill"]), dash: yes(&o["dash"]) },
@@ -317,10 +338,10 @@ impl Obj {
         };
         let mut out = Obj::new(id, color, size, kind);
         if let Some(t) = o.get("t").filter(|t| t.is_object()) {
-            out.t = Place { x: num(&t["x"], 1e5)?, y: num(&t["y"], 1e5)?, r: num(&t["r"], 1e5)?, s: pos(&t["s"], 1e3)? };
+            out.t = Place { x: num(&t["x"], 1e5)?, y: num(&t["y"], 1e5)?, r: num(&t["r"], 1e5)?, s: pos(&t["s"], 0.05, 1e3)?.min(40.) };
         }
         for e in o["er"].as_array().into_iter().flatten() {
-            if let (Some(size), Some(p)) = (pos(&e["size"], 1e5), pts(&e["pts"])) { out.er.push(Erase { size, pts: p.into_iter().map(flat).collect() }); }
+            if let (Some(size), Some(p)) = (pos(&e["size"], 0.1, 1e5), pts(&e["pts"])) { out.er.push(Erase { size, pts: p.into_iter().map(flat).collect() }); }
         }
         Some(out)
     }
@@ -364,6 +385,20 @@ mod tests {
         assert!(!Obj { er: vec![Erase { size: 40., pts: vec![[50., 0.]] }], ..o }.hit([50., 0.], 6.));
         let rect = |fill| Obj::new(1, [0; 3], 2., Kind::Shape { kind: "rect", a: [0., 0.], b: [100., 100.], fill, dash: false });
         assert!(!rect(false).hit([50., 50.], 6.) && rect(true).hit([50., 50.], 6.));
+    }
+    #[test] fn dolgu_uc_boyutlu_seklin_tumunu_kaplar() {
+        for kind in ["cube", "cylinder", "cone"] {
+            let o = Obj::new(1, [0; 3], 2., Kind::Shape { kind, a: [0., 0.], b: [200., 200.], fill: true, dash: false });
+            assert!(o.hit([100., 100.], 0.) && o.hit([60., 170.], 0.) && !o.hit([3., 3.], 0.), "{kind}");
+        }
+        let cube = Obj::new(1, [0; 3], 2., Kind::Shape { kind: "cube", a: [0., 0.], b: [200., 200.], fill: true, dash: false });
+        assert!(cube.hit([120., 25.], 0.) && cube.hit([180., 80.], 0.), "üst ve yan yüz");
+    }
+    #[test] fn dosyadaki_cok_kucuk_boyutlar_sonsuza_gitmez() {
+        let o = json!({"type":"media","x":100,"y":100,"w":1e-40,"h":1e-40,"emoji":"a","t":{"x":0,"y":0,"r":0,"s":1e-38},"er":[{"size":1e-30,"pts":[[0,0]]}]});
+        let o = Obj::from_json(1, &o).unwrap();
+        assert!(o.bx[2] > o.bx[0] && o.t.s == 0.05 && o.er[0].size == 0.1);
+        assert!(o.to_local([5., 5.]).iter().all(|v| v.is_finite()) && !near_line([0.; 2], 0, |_| [0.; 2], false, 9.) && !inside([0.; 2], &[]));
     }
     #[test] fn shift_kare_ve_aci_kilitler() {
         near(constrain("rect", [0., 0.], [-30., 50.]), [-50., 50.]);

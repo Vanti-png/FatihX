@@ -9,6 +9,7 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 // MEDIA, sites.rs içindeki is_gif_media ile aynı kalmalı; son denetim orada yapılır.
 const SCRIPT: &str = r#"
 (() => {
+  if (!/(^|\.)(klipy|giphy|tenor)\.com$/.test(location.hostname)) return;
   const MEDIA = /^https:\/\/(media|static|i|c)\d*\.(klipy|giphy|tenor)\.com\//;
   const send = window.ipc.postMessage.bind(window.ipc);
   addEventListener('click', (e) => {
@@ -58,9 +59,15 @@ pub fn main(mut args: impl Iterator<Item = String>) {
             };
             if let Some(src) = found.filter(|s| is_gif_media(s)) { let _ = picked.send_event(Do::Pick(src)); }
         })
-        // WebKitGTK sayfa içi çerçeveleri de sorar; hepsi engellenirse çerez kutuları açılmaz.
+        // WebKitGTK sayfa içi çerçeveleri de aynı yerden sorar; hepsi engellenirse çerez kutuları açılmaz.
+        // Pencerenin kendisi başka siteye giderse aşağıdaki denetim onu geri getirir.
         .with_navigation_handler(|to| is_gif_page(&to) || (cfg!(not(windows)) && to.starts_with("https://")) || to.starts_with("about:"))
         .with_new_window_req_handler(move |to, _| { if is_gif_page(&to) { let _ = opened.send_event(Do::Go(to)); } NewWindowResponse::Deny });
+    #[cfg(not(windows))]
+    let builder = {
+        let (home, back) = (url.clone(), events.create_proxy());
+        builder.with_on_page_load_handler(move |_, at| if !is_gif_page(&at) && !at.starts_with("about:") { let _ = back.send_event(Do::Go(home.clone())); })
+    };
     #[cfg(windows)]
     let view = builder.build(&window);
     #[cfg(not(windows))]

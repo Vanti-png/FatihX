@@ -15,7 +15,7 @@ pub fn build(pages: &[Sheet]) -> Vec<u8> {
     object(&mut out, "<< /Type /Catalog /Pages 2 0 R >>".into(), None);
     object(&mut out, format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", pages.len()), None);
     for (i, p) in pages.iter().enumerate() {
-        let (id, w, h) = (3 + i * 3, 842, (842. * p.height as f32 / p.width as f32).round());
+        let (id, w, h) = (3 + i * 3, 842, (842. * p.height as f32 / p.width.max(1) as f32).round());
         let content = format!("q {w} 0 0 {h} 0 0 cm /Im Do Q");
         object(&mut out, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /XObject << /Im {} 0 R >> >> /Contents {} 0 R >>", id + 1, id + 2), None);
         object(&mut out, format!("<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>", p.width, p.height, p.jpeg.len()), Some(&p.jpeg));

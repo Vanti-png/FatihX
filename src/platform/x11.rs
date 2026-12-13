@@ -31,6 +31,8 @@ pub struct Desktop {
     /// Wayland'da klavye yalnızca yönetilen pencerelere verilir; yazı için görünmez küçük bir pencere kullanılır.
     keyboard: Option<Window>,
     before: Window,
+    /// Çubuk gizliyken görev çubuğunda simge durumunda duran pencere.
+    task: Window,
     cursors: [x11rb::protocol::xproto::Cursor; 5],
     passing: bool,
 }
@@ -93,15 +95,34 @@ impl Desktop {
                 c.create_glyph_cursor(*to, font, font, glyph, glyph + 1, !white, !white, !white, white, white, white)?;
             }
         }
+        let task = c.generate_id()?;
+        let events = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE;
+        c.create_window(0, task, root, 0, 0, 1, 1, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new().event_mask(events))?;
+        describe(task)?;
+        c.change_property32(PropMode::REPLACE, task, atom(&c, "WM_PROTOCOLS")?, AtomEnum::ATOM, &[atom(&c, "WM_DELETE_WINDOW")?])?;
+        // WM_HINTS: başlangıç durumu simge (3).
+        c.change_property32(PropMode::REPLACE, task, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, &[2, 0, 3, 0, 0, 0, 0, 0, 0])?;
+        if let Some(icon) = tiny_skia::Pixmap::decode_png(include_bytes!("../../assets/icon.png")).ok().and_then(|p| small_icon(&p, 64)) {
+            c.change_property32(PropMode::REPLACE, task, atom(&c, "_NET_WM_ICON")?, AtomEnum::CARDINAL, &icon)?;
+        }
+
         // Başka pencereler açılıp öne geçince FatihX yeniden üste alınır.
         c.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY))?;
         let _ = c.randr_select_input(root, x11rb::protocol::randr::NotifyMask::SCREEN_CHANGE);
-        Ok(Desktop { c, root, gc, wins, keyboard, before: NONE, cursors, passing: false })
+        Ok(Desktop { c, root, gc, wins, keyboard, before: NONE, task, cursors, passing: false })
     }
     fn copy(&self, w: &Surface, [x, y, r, b]: [i32; 4]) {
         let _ = self.c.copy_area(w.buffer, w.id, self.gc, x as i16, y as i16, x as i16, y as i16, (r - x) as u16, (b - y) as u16);
     }
     fn raise(c: &RustConnection, ids: &[Window]) { for id in ids { let _ = c.configure_window(*id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)); } }
+}
+/// Pencere yöneticilerinin istediği biçim: en, boy ve ARGB pikseller.
+fn small_icon(p: &tiny_skia::Pixmap, side: u32) -> Option<Vec<u32>> {
+    let mut out = tiny_skia::Pixmap::new(side, side)?;
+    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+    out.draw_pixmap(0, 0, p.as_ref(), &paint, tiny_skia::Transform::from_scale(side as f32 / p.width() as f32, side as f32 / p.height() as f32), None);
+    let argb = out.pixels().iter().map(|p| { let c = p.demultiply(); u32::from_be_bytes([c.alpha(), c.red(), c.green(), c.blue()]) });
+    Some([side, side].into_iter().chain(argb).collect())
 }
 /// Pencereyi tıklamalara kapatır veya açar.
 fn pass(c: &RustConnection, w: Window, on: bool) -> Res<()> {
@@ -174,14 +195,23 @@ impl Host for Desktop {
     }
     fn expose(&mut self, win: Win, area: Area) { self.copy(&self.wins[win as usize], area); }
     fn pass_through(&mut self, on: bool) {
-        if on == self.passing { return; }
+        if on != self.passing { let _ = pass(&self.c, self.wins[0].id, on); }
         self.passing = on;
-        let _ = pass(&self.c, self.wins[0].id, on);
+        // Panelin yazı kutusu fare modunda da klavyeyi almış olabilir; her seferinde geri verilir.
         if on {
             if let Some(k) = self.keyboard { let _ = self.c.unmap_window(k); }
             else if self.before != NONE && self.c.get_input_focus().ok().and_then(|r| r.reply().ok()).is_some_and(|f| self.wins.iter().any(|w| w.id == f.focus)) {
                 let _ = self.c.set_input_focus(InputFocus::POINTER_ROOT, self.before, CURRENT_TIME);
             }
+        }
+        let _ = self.c.flush();
+    }
+    fn taskbar(&mut self, on: bool) {
+        let _ = if on { self.c.map_window(self.task) } else { self.c.unmap_window(self.task) };
+        if let (true, Ok(change)) = (on, atom(&self.c, "WM_CHANGE_STATE")) {
+            // Başlangıç durumunu dikkate almayan masaüstleri için ayrıca simge durumuna alınması istenir.
+            let e = ClientMessageEvent::new(32, self.task, change, [3, 0, 0, 0, 0]);
+            let _ = self.c.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, e);
         }
         let _ = self.c.flush();
     }
@@ -223,9 +253,13 @@ impl Host for Desktop {
         let image = image::open(&file).ok().filter(|_| taken);
         let _ = std::fs::remove_file(&file);
         let image = image.ok_or("Ekran görüntüsü alınamadı. gnome-screenshot kurulu olmalı.")?.into_rgba8();
+        // Araçlar bütün ekranları tek resimde verir; resmin köşesi en soldaki ve en üstteki ekrandır.
+        let all = self.screens();
+        let (left, top) = (all.iter().map(|s| s.area[0]).min().unwrap_or(0), all.iter().map(|s| s.area[1]).min().unwrap_or(0));
         for (i, t) in pic.data_mut().chunks_exact_mut(4).enumerate() {
-            let (px, py) = (x as u32 + i as u32 % w as u32, y as u32 + i as u32 / w as u32);
-            if let Some(p) = image.get_pixel_checked(px, py) { t.copy_from_slice(&[p[0], p[1], p[2], 255]); }
+            let (px, py) = (x - left + i as i32 % w, y - top + i as i32 / w);
+            let p = u32::try_from(px).ok().zip(u32::try_from(py).ok()).and_then(|(x, y)| image.get_pixel_checked(x, y));
+            if let Some(p) = p { t.copy_from_slice(&[p[0], p[1], p[2], 255]); }
         }
         Ok(pic)
     }
@@ -243,7 +277,7 @@ struct Keyboard { first: u8, per: usize, syms: Vec<u32>, dead: Option<&'static s
 impl Keyboard {
     fn load(c: &RustConnection) -> Keyboard {
         let s = c.setup();
-        let map = c.get_keyboard_mapping(s.min_keycode, s.max_keycode - s.min_keycode + 1).ok().and_then(|r| r.reply().ok());
+        let map = c.get_keyboard_mapping(s.min_keycode, (s.max_keycode - s.min_keycode).saturating_add(1)).ok().and_then(|r| r.reply().ok());
         map.map_or_else(Keyboard::default, |m| Keyboard { first: s.min_keycode, per: m.keysyms_per_keycode as usize, syms: m.keysyms, dead: None })
     }
     fn sym(&self, code: u8, column: usize) -> Keysym {
@@ -273,16 +307,29 @@ impl Keyboard {
         let key = self.sym(code, group).key_char().filter(char::is_ascii_alphabetic).map(|c| Key::Char(c.to_ascii_lowercase()));
         if let Some(a) = ACCENTS.iter().find(|a| a.0 == sym) { self.dead = Some(a.1); return (None, None); }
         let Some(c) = sym.key_char().filter(|c| !c.is_control()) else { return (key, None) };
-        let joined = self.dead.take().and_then(|pairs| { let v: Vec<char> = pairs.chars().collect(); v.chunks(2).find(|p| p[0] == c).map(|p| p[1]) });
-        (key, Some(joined.unwrap_or(c).to_string()))
+        let Some(pairs) = self.dead.take() else { return (key, Some(c.to_string())) };
+        let v: Vec<char> = pairs.chars().collect();
+        // Birleşmeyen harfte işaret yutulmaz, harften önce yazılır; listedeki son harf işaretin kendisidir.
+        let joined = v.chunks(2).find(|p| p[0] == c).map(|p| p[1].to_string());
+        (key, Some(joined.unwrap_or_else(|| format!("{}{c}", v[v.len() - 1]))))
     }
 }
 
 #[derive(Clone, Copy, Default)]
 struct Device { pressure: Option<(usize, f32, f32)>, eraser: bool }
-struct Input { c: Rc<RustConnection>, root: Window, ids: Vec<Window>, devices: HashMap<u16, Device>, keys: Keyboard, hot: [Option<u8>; 3], raise: bool, pressure_name: Atom }
+struct Input { c: Rc<RustConnection>, root: Window, ids: Vec<Window>, devices: HashMap<u16, Device>, keys: Keyboard, hot: [Option<u8>; 3], raise: bool, pressure_name: Atom, held: Option<Button>, task: Window, iconic: bool, state: Atom }
 fn fixed(v: i32) -> f32 { v as f32 / 65536. }
 impl Input {
+    /// Ctrl+F9, F10 ve F11; klavye düzeni değişince tuş numaraları da değişebilir.
+    fn grab(&mut self) -> Res<()> {
+        let hot = [Keysym::F9, Keysym::F10, Keysym::F11].map(|k| self.keys.code(k));
+        if hot == self.hot { return Ok(()); }
+        for code in std::mem::replace(&mut self.hot, hot).into_iter().flatten() { self.c.ungrab_key(code, self.root, ModMask::ANY)?; }
+        for code in hot.into_iter().flatten() {
+            for extra in [0u16, 2, 16, 18] { self.c.grab_key(true, self.root, ModMask::from(4 | extra), code, GrabMode::ASYNC, GrabMode::ASYNC)?; }
+        }
+        Ok(())
+    }
     fn win(&self, id: Window) -> Option<Win> { self.ids.iter().position(|x| *x == id).map(|i| WINS[i]) }
     fn device(&mut self, id: u16) -> Device {
         if let Some(d) = self.devices.get(&id) { return *d; }
@@ -309,6 +356,8 @@ impl Input {
                     if press && e.detail < 6 { out.push(Event::Wheel { win, at, delta: if e.detail == 4 { 1. } else { -1. } }); }
                     return;
                 }
+                // İleri ve geri gibi yan tuşlar çizmez.
+                if (press || release) && e.detail > 3 { return; }
                 let device = self.device(e.sourceid);
                 let pressure = device.pressure.and_then(|(n, min, max)| {
                     let set = |i: usize| e.valuator_mask.get(i / 32).is_some_and(|m| m & (1 << (i % 32)) != 0);
@@ -316,7 +365,15 @@ impl Input {
                     Some((v.integral as f32 - min) / (max - min))
                 });
                 let button = match e.detail { _ if device.eraser => Button::Eraser, 2 => Button::Middle, 3 => Button::Right, _ => Button::Left };
-                let phase = if press { Phase::Down(button) } else if release { Phase::Up } else { Phase::Move };
+                // Sürüklerken basılan ikinci tuş, ilkinin hareketini etkilemez.
+                let phase = if press {
+                    if self.held.is_some() { return; }
+                    self.held = Some(button);
+                    Phase::Down(button)
+                } else if release {
+                    if self.held.take_if(|b| *b == button).is_none() { return; }
+                    Phase::Up
+                } else { Phase::Move };
                 out.push(Event::Pointer(Pointer { win, id: 0, phase, at, screen, touch: false, pressure, shift: e.mods.effective & 1 != 0 }));
             }
             X::XinputTouchBegin(e) | X::XinputTouchUpdate(e) | X::XinputTouchEnd(e) => {
@@ -325,6 +382,10 @@ impl Input {
                 let (at, screen) = ([fixed(e.event_x), fixed(e.event_y)], [fixed(e.root_x), fixed(e.root_y)]);
                 out.push(Event::Pointer(Pointer { win, id: e.detail | 0x1_0000, phase, at, screen, touch: true, pressure: None, shift: e.mods.effective & 1 != 0 }));
             }
+            // Başka program fareyi ele geçirdi: bırakma haberi gelmeyecek, yarım hareket ekran dışında bitirilir.
+            X::LeaveNotify(e) if e.mode == NotifyMode::GRAB => if let (Some(win), Some(_)) = (self.win(e.event), self.held.take()) {
+                out.push(Event::Pointer(Pointer { win, id: 0, phase: Phase::Up, at: [-9999.; 2], screen: [-9999.; 2], touch: false, pressure: None, shift: false }));
+            },
             X::LeaveNotify(e) if e.mode == NotifyMode::NORMAL => if let Some(w) = self.win(e.event) { out.push(Event::Leave(w)); },
             X::KeyPress(e) => {
                 if e.event == self.root {
@@ -338,7 +399,16 @@ impl Input {
                 if let Some(key) = key { out.push(Event::Key { key, ctrl, shift: has(KeyButMask::SHIFT), alt }); }
                 if let Some(t) = text.filter(|_| !ctrl && !alt) { out.push(Event::Text(t)); }
             }
-            X::MappingNotify(_) => self.keys = Keyboard::load(&self.c),
+            X::MappingNotify(_) => { self.keys = Keyboard::load(&self.c); let _ = self.grab(); }
+            // Görev çubuğu penceresi simge durumundan çıkarıldıysa düğmesine tıklanmıştır.
+            X::PropertyNotify(e) if e.window == self.task && e.atom == self.state => {
+                let now = self.c.get_property(false, self.task, self.state, AtomEnum::ANY, 0, 2).ok().and_then(|r| r.reply().ok()).and_then(|r| r.value32()?.next());
+                match now { Some(3) => self.iconic = true, Some(1) if std::mem::take(&mut self.iconic) => out.push(Event::ShowBar), _ => {} }
+            }
+            X::FocusIn(e) if e.event == self.task => if std::mem::take(&mut self.iconic) { out.push(Event::ShowBar); },
+            X::UnmapNotify(e) if e.window == self.task => {}
+            X::ClientMessage(e) if e.window == self.task => out.push(Event::Quit),
+            X::MapNotify(e) if e.window == self.task => {}
             X::MapNotify(e) => self.raise |= !e.override_redirect && !self.ids.contains(&e.window),
             X::ConfigureNotify(e) => self.raise |= !e.override_redirect && !self.ids.contains(&e.window) && e.window != self.root,
             X::RandrScreenChangeNotify(_) => out.push(Event::Display),
@@ -348,6 +418,21 @@ impl Input {
 }
 
 // ---- Ana döngü ------------------------------------------------------------
+
+/// Nasıl çıkılırsa çıkılsın yardımcı programı kapatır ve bağlantı dosyasını siler.
+struct Cleanup { socket: PathBuf, helper: Option<Child> }
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+        if let Some(h) = &mut self.helper { let _ = h.kill(); let _ = h.wait(); }
+    }
+}
+static SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// Oturum kapanırken gelen sinyal, ana döngüyü uyandıran bir bayta çevrilir.
+extern "C" fn on_signal(_: libc::c_int) {
+    // SAFETY: write, sinyal işleyicide kullanılmasına izin verilen bir çağrıdır.
+    unsafe { libc::write(SIGNAL.load(std::sync::atomic::Ordering::Relaxed), b"q".as_ptr().cast(), 1); }
+}
 
 fn composited(c: &RustConnection, screen: usize) -> bool {
     atom(c, &format!("_NET_WM_CM_S{screen}")).ok().and_then(|a| c.get_selection_owner(a).ok()?.reply().ok()).is_some_and(|r| r.owner != NONE)
@@ -367,26 +452,28 @@ fn start() -> Res<()> {
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
+    let mut cleanup = Cleanup { socket, helper: None };
 
     let (c, number) = RustConnection::connect(None)?;
     let c = Rc::new(c);
     // Saydam pencereler için bir birleştirici gerekir; yoksa hafif olan xcompmgr başlatılır.
-    let mut helper: Option<Child> = None;
     if !composited(&c, number) && !wayland() {
-        helper = Command::new("xcompmgr").stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
+        cleanup.helper = Command::new("xcompmgr").stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
         for _ in 0..40 { if composited(&c, number) { break; } std::thread::sleep(Duration::from_millis(50)); }
         if !composited(&c, number) { complain("Saydamlık kapalı olduğu için ekranın üstüne çizilemiyor. Masaüstü ayarlarından pencere birleştirmeyi (compositing) aç veya xcompmgr kur."); return Ok(()); }
     }
     let screen = c.setup().roots[number].clone();
     let host = Desktop::new(c.clone(), &screen)?;
-    let mut input = Input { c: c.clone(), root: screen.root, ids: host.wins.iter().map(|w| w.id).collect(), devices: HashMap::new(), keys: Keyboard::load(&c), hot: [None; 3], raise: false, pressure_name: atom(&c, "Abs Pressure")? };
-    input.hot = [Keysym::F9, Keysym::F10, Keysym::F11].map(|k| input.keys.code(k));
-    for code in input.hot.into_iter().flatten() {
-        for extra in [0u16, 2, 16, 18] { c.grab_key(true, screen.root, ModMask::from(4 | extra), code, GrabMode::ASYNC, GrabMode::ASYNC)?; }
-    }
+    let task = host.task;
+    let mut input = Input { c: c.clone(), root: screen.root, ids: host.wins.iter().map(|w| w.id).collect(), devices: HashMap::new(), keys: Keyboard::load(&c), hot: [None; 3], raise: false, pressure_name: atom(&c, "Abs Pressure")?, held: None, task, iconic: false, state: atom(&c, "WM_STATE")? };
+    input.grab()?;
     let (wake, mut ring) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
     ring.set_nonblocking(true)?;
+    let quit = wake.try_clone()?;
+    SIGNAL.store(quit.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: on_signal yalnızca açık kalan `quit` tanımlayıcısına yazar.
+    unsafe { for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] { libc::signal(s, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t); } }
     let ids = input.ids.clone();
     let mut app = App::new(Box::new(host), std::sync::Arc::new(move || { let _ = (&wake).write(&[1]); }), dir);
     let (mut events, mut last_raise) = (vec![], Instant::now());
@@ -404,7 +491,9 @@ fn start() -> Res<()> {
             let ms = wait.map_or(-1, |d| d.as_millis().min(60_000) as i32 + 1);
             // SAFETY: fds üç geçerli tanımlayıcı içerir ve çağrı boyunca yaşar.
             unsafe { libc::poll(fds.as_mut_ptr(), 3, ms); }
-            while ring.read(&mut [0; 64]).is_ok_and(|n| n > 0) {}
+            let mut bytes = [0; 64];
+            while let Ok(n @ 1..) = ring.read(&mut bytes) { if bytes[..n].contains(&b'q') { app.quit = true; } }
+            if app.quit { break; }
             while listener.accept().is_ok() { app.event(Event::ShowBar); }
             next = c.poll_for_event()?;
         }
@@ -423,8 +512,7 @@ fn start() -> Res<()> {
     }
 
     app.save_settings();
-    let _ = std::fs::remove_file(socket);
-    if let Some(mut h) = helper { let _ = h.kill(); let _ = h.wait(); }
+    drop(cleanup);
     Ok(())
 }
 
@@ -461,6 +549,12 @@ pub fn show_keyboard() {
     first(vec![words("dbus-send --print-reply --dest=org.onboard.Onboard /org/onboard/Onboard/Keyboard org.onboard.Onboard.Keyboard.Show"), words("onboard"), words("florence")]);
 }
 
+fn may_replace(file: &Path) -> bool {
+    let text = format!("“{}” zaten var. Üzerine yazılsın mı?", file.file_name().unwrap_or_default().to_string_lossy());
+    let zenity = Command::new("zenity").args(["--question", "--no-markup", "--title=FatihX", "--text", &text]).stderr(Stdio::null()).status();
+    zenity.or_else(|_| Command::new("kdialog").args(["--title", "FatihX", "--warningyesno", &text]).status()).is_ok_and(|s| s.success())
+}
+
 /// Dosya penceresini açar ve kapanana kadar bekler; ayrı iş parçacığında çağrılır.
 pub fn file_dialog(ask: FileAsk) -> Option<Vec<PathBuf>> {
     let mask: Vec<String> = ask.filter.1.iter().flat_map(|e| [format!("*.{e}"), format!("*.{}", e.to_uppercase())]).collect();
@@ -477,25 +571,34 @@ pub fn file_dialog(ask: FileAsk) -> Option<Vec<PathBuf>> {
         k.args([if ask.save_as.is_some() { "--getsavefilename" } else { "--getopenfilename" }, ask.save_as.as_deref().unwrap_or("."), &format!("{} ({mask})", ask.filter.0)]);
         k.output()
     }).ok()?;
+    if !out.status.success() { return None; }
     let files = String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.starts_with('/')).map(|l| {
         let mut p = PathBuf::from(l);
-        if ask.save_as.is_some() && p.extension().is_none() { p.set_extension(ask.filter.1[0]); }
-        p
-    }).collect::<Vec<_>>();
+        // Uzantı eklenince ad değişir; dosya penceresinin üzerine yazma sorusu bu yeni adı kapsamaz.
+        if ask.save_as.is_some() && p.extension().is_none_or(|e| !e.eq_ignore_ascii_case(ask.filter.1[0])) {
+            let mut name = p.into_os_string();
+            name.push(format!(".{}", ask.filter.1[0]));
+            p = name.into();
+            if p.exists() && !may_replace(&p) { return None; }
+        }
+        Some(p)
+    }).collect::<Option<Vec<_>>>()?;
     (!files.is_empty()).then_some(files)
 }
 
 /// Sistemin vekil sunucusu ve sertifikalarıyla indirir.
 pub fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let curl = ["-fsSL", "--connect-timeout", "10", "--max-time", "60", "--max-redirs", "8", "--proto", "=http,https", "-A", "FatihX/2.0", "-H", "Accept: image/*,text/html;q=0.9,*/*;q=0.5", "--", url];
+    let curl = ["-fsSL", "--connect-timeout", "10", "--max-time", "60", "--max-redirs", "8", "--proto", "=http,https", "--proto-redir", "=http,https", "-A", "FatihX/2.0", "-H", "Accept: image/*,text/html;q=0.9,*/*;q=0.5", "--", url];
     let spawn = |program: &str, args: &[&str]| Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = spawn("curl", &curl).or_else(|_| spawn("wget", &["-nv", "-O", "-", "--tries=1", "--timeout=20", "-U", "FatihX/2.0", "--", url])).map_err(|_| "İndirmek için curl kurulu olmalı.")?;
+    let mut child = spawn("curl", &curl).or_else(|_| spawn("wget", &["-nv", "-O", "-", "--tries=1", "--timeout=20", "--max-redirect=8", "-U", "FatihX/2.0", "--", url])).map_err(|_| "İndirmek için curl kurulu olmalı.")?;
+    // Hata çıktısı ayrı okunur; dolarsa indirme takılırdı.
+    let errors = child.stderr.take().map(|e| std::thread::spawn(move || { let mut text = vec![]; let _ = e.take(1 << 16).read_to_end(&mut text); text }));
     let mut data = vec![];
     let read = child.stdout.take().map(|o| o.take(max as u64 + 1).read_to_end(&mut data));
     if data.len() > max { let _ = child.kill(); let _ = child.wait(); return Err("Görsel 40 MB sınırını aşıyor.".into()); }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() && matches!(read, Some(Ok(_))) { return Ok(data); }
-    let text = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() && matches!(read, Some(Ok(_))) { return Ok(data); }
+    let text = String::from_utf8_lossy(&errors.and_then(|t| t.join().ok()).unwrap_or_default()).to_lowercase();
     let code = text.split("error").filter_map(|p| p.trim_start_matches([':', ' ']).get(..3)?.parse::<u16>().ok()).find(|c| *c >= 400);
     Err(code.map_or("İndirilemedi. İnternet bağlantısını kontrol et.".into(), |c| format!("Site bu bağlantıyı vermedi (hata {c}).")))
 }
@@ -520,6 +623,7 @@ pub fn gif_window(url: &str, auto: bool, dir: &Path) -> Result<Option<String>, S
     assert_eq!((text(&mut keys, 8, 0), text(&mut keys, 8, 1), text(&mut keys, 8, 2), text(&mut keys, 9, 128)), ("i".into(), "İ".into(), "İ".into(), "@".into()));
     assert_eq!(text(&mut keys, 10, 0), "");
     assert_eq!(text(&mut keys, 8, 0), "î");
+    assert_eq!((text(&mut keys, 10, 0), text(&mut keys, 9, 0)), ("".into(), "^q".into()));
     assert_eq!((text(&mut keys, 11, 16), keys.press(11, 0).0), ("1".into(), Some(Key::End)));
     assert_eq!(keys.press(9, 4).0, Some(Key::Char('q')));
 }
