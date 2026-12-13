@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { SHAPES, constrain, hitTest, localBox, matrix, sanitize, shapeLines, toLocal, toWorld } from '../src/ui/geometry.js';
 import { buildPdf } from '../src/pdf.js';
 import { sniffImage } from '../src/sniff.js';
+import { isGifMedia, isGifPage, previewImage, searchUrl } from '../src/gif-sites.js';
 
 const near = (a, b) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < 1e-6, `${a} != ${b}`));
 const stroke = { type: 'stroke', pen: 'pen', color: '#ff0000', size: 10, pts: [[0, 0], [100, 0]] };
@@ -63,4 +64,20 @@ test('resim türü içerikten anlaşılır', () => {
   assert.equal(sniffImage(Buffer.from('<?xml version="1.0"?>\n<svg xmlns="x">')), 'svg');
   assert.equal(sniffImage(Buffer.from('<html><svg></svg></html>')), null);
   assert.equal(sniffImage(Buffer.alloc(0)), null);
+});
+
+test('GIF sitelerinin sayfa ve medya adresleri ayrılır', () => {
+  assert.ok(isGifPage('https://klipy.com/gifs/talking-tom-tiktok-sticker'));
+  assert.ok(!isGifPage('https://klipy.com.example.org/x'));
+  assert.ok(!isGifPage('https://media.tenor.com/a/b.gif'));
+  assert.ok(isGifMedia('https://static2.klipy.com/ii/a.gif') && isGifMedia('https://media3.giphy.com/a.webp') && isGifMedia('https://media.tenor.com/a.gif'));
+  assert.ok(!isGifMedia('http://media.tenor.com/a.gif') && !isGifMedia('https://klipy.com/klipy-banner.png') && !isGifMedia('bozuk'));
+  assert.equal(searchUrl('klipy', ' kedi & köpek '), 'https://klipy.com/search/kedi%20%26%20k%C3%B6pek');
+});
+
+test('sayfanın önizleme görselinde GIF öne alınır', () => {
+  const html = '<meta property="og:image" content="/a.webp"><meta property="og:image:width" content="400"><meta content="https://x.com/b.gif?a=1&amp;b=2" property="og:image">';
+  assert.equal(previewImage(html, 'https://x.com/p'), 'https://x.com/b.gif?a=1&b=2');
+  assert.equal(previewImage('<meta property="og:image" content="/a.webp">', 'https://x.com/p'), 'https://x.com/a.webp');
+  assert.equal(previewImage('<meta property="og:image" content="file:///c:/x.png">', 'https://x.com'), null);
 });

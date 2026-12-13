@@ -26,6 +26,7 @@ const EMOJI = [...new Intl.Segmenter().segment(
 const root = document.getElementById('panel');
 let state = await fx.state();
 let stickerTab = 'animated';
+let gifQuery = '';
 let shown = '';
 
 /** Küçük DOM yardımcısı: h('button.choice', {onclick}, çocuklar...) */
@@ -110,14 +111,14 @@ const views = {
   text: () => ['Yazı', section('Boyut', slider('textSize', 14, 160)), toggle('textBold', 'Kalın yazı'), colors(),
     h('p.note', {}, 'Ekrana dokun ve yaz. Düzenlemek için yazıya tekrar dokun, bitirmek için Esc.')],
   sticker: () => ['Sticker ve GIF',
-    h('div.tabs', {}, ...[['animated', 'Hareketli'], ['emoji', 'Emoji'], ['mine', 'Görsellerim']].map(([tab, label]) =>
+    h('div.tabs', {}, ...[['animated', 'Hareketli'], ['emoji', 'Emoji'], ['search', 'GIF ara'], ['mine', 'Benim']].map(([tab, label]) =>
       h(`button${stickerTab === tab ? '.on' : ''}`, { onclick: () => { stickerTab = tab; render(); } }, label))),
     stickerGrid(),
     h('div.grid.c2', {},
       h('button.choice', { onclick: run('importFiles') }, glyph('addImage'), 'Dosyadan ekle'),
       h('button.choice', { onclick: run('paste') }, glyph('paste'), 'Panodan ekle')),
     h('form', { onsubmit: (e) => { e.preventDefault(); const input = e.target.elements[0]; if (input.value) fx.cmd('addUrl', input.value); input.value = ''; } },
-      h('input', { type: 'url', placeholder: 'GIF veya görsel bağlantısı', ariaLabel: 'Görsel bağlantısı' }), h('button.primary', { type: 'submit' }, 'Ekle'))],
+      h('input', { type: 'url', placeholder: 'GIF, görsel veya sayfa bağlantısı', ariaLabel: 'Görsel bağlantısı' }), h('button.primary', { type: 'submit' }, 'Ekle'))],
   board: () => ['Tahta',
     h('div.grid.c3', {}, ...Object.entries(BACKGROUNDS).map(([bg, label]) => h(`button.bg${state.bg === bg ? '.on' : ''}`, { ariaPressed: String(state.bg === bg), onclick: run('setBg', bg) },
       thumbnail(94, 54, (ctx) => {
@@ -147,7 +148,16 @@ const views = {
     h('p.note', {}, 'Özgür yazılım, GPLv3. Garantisizdir. ', h('button.link', { onclick: run('source') }, 'Kaynak kodu'))]
 };
 
+function gifSearch() {
+  return h('div.search', {},
+    h('form', { onsubmit: (e) => { e.preventDefault(); fx.cmd('searchGifs', gifQuery); } },
+      h('input', { type: 'search', value: gifQuery, placeholder: 'kedi, alkış, aferin…', ariaLabel: 'GIF ara', oninput: (e) => { gifQuery = e.target.value; } }),
+      h('button.primary', { type: 'submit' }, 'Ara')),
+    h('div.grid.c3', {}, ...[['klipy', 'Klipy'], ['giphy', 'Giphy'], ['tenor', 'Tenor']].map(([site, label]) => choice(state.gifSite === site, { onclick: () => fx.patch({ gifSite: site }) }, label))),
+    h('p.note', {}, 'Site ayrı pencerede açılır. Beğendiğin GIF’e tıklayınca ekrana eklenir ve Benim sekmesinde saklanır.'));
+}
 function stickerGrid() {
+  if (stickerTab === 'search') return gifSearch();
   if (stickerTab === 'emoji') return h('div.grid.c8.scroll', {}, ...EMOJI.map((emoji) => h('button.emoji', { onclick: run('addMedia', { emoji }), ariaLabel: emoji }, emoji)));
   const cell = (src, label) => h('button.item', { onclick: run('addMedia', { src }), title: label, ariaLabel: label }, h('img', { src: `/${src}`, alt: '' }));
   if (stickerTab === 'animated') return h('div.grid.c4.scroll', {}, ...STICKERS.map((name) => cell(`stickers/${name}.svg`, name)));
@@ -179,7 +189,7 @@ fx.onState((next) => {
   const changed = JSON.stringify(next) !== JSON.stringify(state);
   state = next;
   // Kaydırıcı sürüklenirken yeniden kurmak tutuşu koparırdı; yazılan bağlantı da silinmesin.
-  if (changed && !dragging && !document.activeElement?.matches('input[type="url"]')) render();
+  if (changed && !dragging && !document.activeElement?.matches('input[type="url"], input[type="search"]')) render();
 });
 addEventListener('keydown', (e) => { if (e.key === 'Escape') fx.patch({ panel: '' }); });
 render();

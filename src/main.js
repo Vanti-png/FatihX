@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFile
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isGifMedia, isGifPage, isGifSite, previewImage, searchUrl } from './gif-sites.js';
 import { buildPdf } from './pdf.js';
 import { sniffImage } from './sniff.js';
 
@@ -17,7 +18,7 @@ const ORIGIN = 'fx://app/';
 const MAX_IMAGE = 40 * 1024 * 1024;
 const MAX_PROJECT = 400 * 1024 * 1024;
 const SAVED = ['pen', 'color', 'penSize', 'markerSize', 'eraser', 'eraserSize', 'shape', 'shapeSize', 'fill', 'dash',
-  'textSize', 'textBold', 'theme', 'scale', 'library', 'barPos'];
+  'textSize', 'textBold', 'theme', 'scale', 'library', 'barPos', 'gifSite'];
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'fx', privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
 if (!app.requestSingleInstanceLock()) app.exit();
@@ -26,7 +27,7 @@ const state = {
   tool: 'mouse', lastTool: 'pen', pen: 'pen', color: '#ff3b4e', penSize: 5, markerSize: 24, eraser: 'pixel', eraserSize: 44,
   shape: 'rect', shapeSize: 5, fill: false, dash: false, textSize: 40, textBold: true,
   bg: 'none', page: 1, pages: 1, canUndo: false, canRedo: false, hasContent: false,
-  spot: false, curtain: false, timer: false, panel: '', panelY: 0, collapsed: false, theme: 'dark', scale: 1, library: [], barPos: null
+  spot: false, curtain: false, timer: false, panel: '', panelY: 0, collapsed: false, theme: 'dark', scale: 1, library: [], barPos: null, gifSite: 'klipy'
 };
 let overlay, bar, panel, timer, tray, snipping = false, hot = false, saveTimer, mediaDir, settingsFile, quitting = false;
 const windows = () => [overlay, bar, panel, timer].filter((w) => w && !w.isDestroyed());
@@ -179,10 +180,10 @@ async function storeFiles(files) {
   return added;
 }
 
-async function downloadImage(url) {
+async function download(url, from = net) {
   const { protocol: scheme } = new URL(url);
   if (scheme !== 'https:' && scheme !== 'http:') throw new Error('Yalnızca http ve https bağlantıları eklenebilir.');
-  const response = await net.fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(20000) });
+  const response = await from.fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(20000) });
   if (!response.ok) throw new Error(`Görsel indirilemedi (${response.status}).`);
   const parts = [];
   let size = 0;
@@ -191,8 +192,70 @@ async function downloadImage(url) {
     if (size > MAX_IMAGE) throw new Error('Görsel 40 MB sınırını aşıyor.');
     parts.push(part);
   }
-  return storeImage(Buffer.concat(parts));
+  return Buffer.concat(parts);
 }
+
+/** Görsel ya da görselin durduğu sayfa adresini ekler. GIF siteleri pencerede açılırsa boş liste döner. */
+async function importUrl(url) {
+  if (isGifPage(url)) {
+    openGifs(url, true);
+    return [];
+  }
+  let data = await download(url);
+  if (!sniffImage(data)) {
+    const image = previewImage(data.toString('utf8'), url);
+    if (!image) throw new Error('Bu bağlantıda eklenebilecek bir görsel bulunamadı.');
+    data = await download(image);
+  }
+  return [storeImage(data)];
+}
+
+// ---- GIF arama ------------------------------------------------------------
+
+let gifs = null, autoPick = false;
+
+function openGifs(url, auto = false) {
+  autoPick = auto;
+  patch({ panel: '' });
+  if (!gifs) {
+    const area = screen.getDisplayMatching(overlay.getBounds()).workArea;
+    const width = Math.min(1000, area.width - 40), height = Math.min(760, area.height - 40);
+    gifs = new BrowserWindow({
+      parent: overlay, width, height, x: area.x + Math.round((area.width - width) / 2), y: area.y + Math.round((area.height - height) / 2),
+      title: "Eklemek istediğin GIF'e tıkla", icon: path.join(SRC, 'ui/icon.png'), minimizable: false, skipTaskbar: true,
+      webPreferences: { preload: path.join(SRC, 'gif-preload.cjs'), partition: 'persist:gif', sandbox: true, contextIsolation: true }
+    });
+    gifs.removeMenu();
+    gifs.setAlwaysOnTop(true, 'screen-saver');
+    const { webContents: page } = gifs;
+    page.session.setPermissionRequestHandler((_wc, _permission, done) => done(false));
+    page.session.on('will-download', (e) => e.preventDefault());
+    page.setWindowOpenHandler(() => ({ action: 'deny' }));
+    page.on('will-navigate', (e) => { if (!isGifPage(e.url)) e.preventDefault(); });
+    page.on('page-title-updated', (e) => e.preventDefault());
+    page.on('dom-ready', () => { page.insertCSS('a img { cursor: copy !important; }').catch(() => {}); });
+    gifs.on('closed', () => { gifs = null; });
+  }
+  gifs.loadURL(url).catch((error) => {
+    // ERR_ABORTED: site başka adrese yönlendirdi, sayfa açılmaya devam ediyor.
+    if (error.code !== 'ERR_ABORTED' && gifs) { gifs.close(); toast('GIF sitesi açılamadı. İnternet bağlantını kontrol et.'); }
+  });
+}
+
+async function pickGif(url) {
+  if (!gifs || !isGifMedia(url)) return;
+  autoPick = false;
+  const { session: from } = gifs.webContents;
+  gifs.close();
+  toast('GIF ekleniyor…');
+  try { place([storeImage(await download(url, from))]); } catch (error) { toast(error.message); }
+}
+ipcMain.on('gif-page', (e, head) => {
+  if (!autoPick || !gifs || e.sender !== gifs.webContents) return;
+  const image = previewImage(String(head), gifs.webContents.getURL());
+  if (image) pickGif(image);
+});
+ipcMain.on('gif-pick', (e, url) => { if (gifs && e.sender === gifs.webContents) pickGif(String(url)); });
 
 async function pasteImage() {
   // Kopyalanan GIF'ler bitmap olarak tek kareye düşer; önce özgün dosyaya veya adrese bakılır.
@@ -209,7 +272,7 @@ async function pasteImage() {
   const url = html.match(/<img[^>]+src="(https?:\/\/[^"]+)"/i)?.[1].replaceAll('&amp;', '&')
     ?? (await clipboard.readText()).trim().match(/^https?:\/\/\S+$/)?.[0];
   if (url) {
-    try { return [await downloadImage(url)]; } catch (error) { if (!bitmap) throw error; }
+    try { return await importUrl(url); } catch (error) { if (!bitmap) throw error; }
   }
   if (!bitmap) throw new Error('Panoda görsel yok.');
   return [storeImage(bitmap)];
@@ -255,7 +318,7 @@ async function snip() {
   overlay.webContents.send('cmd', 'snip', image.toDataURL());
 }
 
-/** Çizim penceresinden istek gönderip yanıtını bekler. */
+/** Aynı anda tek istek desteklenir: yenisi, bekleyen isteğin yanıtını iptal eder. */
 function askOverlay(name) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => { ipcMain.removeAllListeners('reply'); reject(new Error('Çizim penceresi yanıt vermedi.')); }, 60000);
@@ -325,7 +388,8 @@ const commands = {
     if (!canceled) place(await storeFiles(filePaths));
   },
   async paste() { place(await pasteImage()); },
-  async addUrl(url) { toast('Görsel indiriliyor…'); place([await downloadImage(String(url))]); },
+  async addUrl(url) { toast('Görsel indiriliyor…'); place(await importUrl(String(url))); },
+  searchGifs(query) { openGifs(searchUrl(isGifSite(state.gifSite) ? state.gifSite : 'klipy', String(query ?? ''))); },
   async addData({ data, x, y, w, h }) {
     const src = storeImage(Buffer.from(String(data).split(',')[1] ?? '', 'base64'));
     overlay.webContents.send('cmd', 'addMedia', { src, x, y, w, h });

@@ -1,7 +1,7 @@
 {
   "name": "fatihx",
   "productName": "FatihX",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Akıllı tahtalar ve bilgisayarlar için modern ekran kalemi: çizim, şekil, GIF ve sticker.",
   "type": "module",
   "main": "src/main.js",

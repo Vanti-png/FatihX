@@ -31,7 +31,7 @@ function publish() {
   });
 }
 
-/** Yeni nesne listesini uygular; nesneler değiştirilmez, kopyalanır. Geri alma listeleri saklar. */
+/** Geri alma eski listeleri tuttuğu için nesneler yerinde değiştirilmemeli, kopyalanmalıdır. */
 function commit(objects) {
   const p = page();
   p.undo.push(p.objects);
@@ -627,7 +627,6 @@ addEventListener('keydown', (e) => {
   else if (keys[key]) fx.patch({ tool: keys[key][0], ...(keys[key][1] && { pen: keys[key][1] }) });
 });
 
-// Dosya veya tarayıcıdan görsel sürükleyip bırakma.
 addEventListener('dragover', (e) => e.preventDefault());
 addEventListener('drop', async (e) => {
   e.preventDefault();

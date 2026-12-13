@@ -8,6 +8,7 @@ Akıllı tahtalar ve bilgisayarlar için modern, özgür bir ekran kalemi. Açı
 
 - **Kalemler:** kalem, basınca veya hıza duyarlı fırça, fosforlu, kendiliğinden kaybolan lazer. 24 hazır renk ve özel renk.
 - **Sticker ve GIF:** 18 özgün hareketli sticker, 161 emoji, kendi GIF / PNG / JPG / WebP / SVG dosyaların. Dosyadan, panodan, bağlantıdan veya sürükleyip bırakarak eklenir; taşınır, büyütülür, döndürülür.
+- **GIF arama:** Klipy, Giphy ve Tenor uygulamanın içinde açılır; GIF'e tıklayınca ekrana eklenir.
 - **Şekiller:** 18 şekil; oklar, çokgenler, prizma, silindir, koni, koordinat düzlemi, sayı doğrusu.
 - **Silgi:** sürterek silme veya nesneyi tümüyle silme. 100 adıma kadar geri alma.
 - **Tahta:** beyaz, krem, siyah, yeşil, kareli, çizgili, noktalı ve nota zeminleri; çoklu sayfa.
@@ -15,7 +16,7 @@ Akıllı tahtalar ve bilgisayarlar için modern, özgür bir ekran kalemi. Açı
 - **Kaydetme:** ekran görüntüsü, ekrandan kesme, çok sayfalı PDF, yeniden açılabilen `.fatihx` dosyası.
 - Çoklu dokunma, açık ve koyu tema, akıllı tahtalar için üç arayüz boyu.
 
-Çizimlerin ve görsellerin bilgisayarında kalır. Uygulama yalnızca sen bir görsel bağlantısı eklediğinde internete bağlanır.
+Çizimlerin ve görsellerin bilgisayarında kalır. Uygulama yalnızca GIF aradığında veya bağlantıdan görsel eklediğinde internete bağlanır. GIF'lerin hakları sahiplerine aittir.
 
 ## Kısayollar
 

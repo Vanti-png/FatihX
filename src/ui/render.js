@@ -16,7 +16,6 @@ function smoothPath(ctx, pts) {
   if (pts.length > 1) ctx.lineTo(pts.at(-1)[0], pts.at(-1)[1]);
 }
 
-/** Nesneyi kendi yerel koordinatlarında çizer. */
 export function drawLocal(ctx, o) {
   ctx.strokeStyle = ctx.fillStyle = o.color;
   ctx.lineCap = ctx.lineJoin = 'round';
@@ -68,7 +67,7 @@ function eraseLocal(ctx, erasures) {
   ctx.globalCompositeOperation = 'source-over';
 }
 
-/** Silgi izi olan nesneyi ayrı tuvalde hazırlar; sonuç tümüyle boşsa false döner. */
+/** Silgi izli nesneyi scratch tuvaline çizer ve yerini döner; nesne ekran dışındaysa null. */
 function prepare(o, k, width, height) {
   const b = worldBox(o);
   const x = Math.max(0, Math.floor(b[0] * k)), y = Math.max(0, Math.floor(b[1] * k));
