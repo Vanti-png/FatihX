@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#wrap { width: max-content; }
+#bar { width: 60px; padding: 4px 6px 8px; display: flex; flex-direction: column; align-items: center; gap: 2px; border-radius: 20px; background: var(--surface); border: 1px solid var(--line); }
+.grip { width: 100%; height: 22px; display: grid; place-items: center; color: var(--muted); -webkit-app-region: drag; cursor: grab; }
+#bar button { position: relative; width: 46px; height: 42px; display: grid; place-items: center; border-radius: 13px; transition: background .12s; }
+#bar button:hover { background: var(--hover); }
+#bar button:active { transform: scale(.94); }
+#bar button.on { background: var(--accent); color: var(--on-accent); }
+#bar button.open:not(.on) { background: var(--hover); }
+#bar button:disabled { opacity: .32; pointer-events: none; }
+/* Köşe noktası: ikinci basışta ayar paneli açılır. */
+#bar button.more::after { content: ""; position: absolute; right: 5px; bottom: 5px; width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .6; }
+#bar hr { width: 30px; height: 1px; margin: 4px 0; border: 0; background: var(--line); }
+#bar .ink { width: 26px; height: 26px; border-radius: 50%; border: 3px solid var(--surface); outline: 2px solid var(--line); }
+.row { display: flex; gap: 2px; }
+#bar .row button { width: 23px; height: 36px; border-radius: 9px; }
+#bar .row svg { width: 17px; height: 17px; }
+#bar.collapsed { padding: 4px; border-radius: 18px; }
+#bar.collapsed button { width: 50px; height: 48px; }

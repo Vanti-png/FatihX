@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+:root {
+  --surface: #151b1d;
+  --raised: #20282b;
+  --hover: #2b3538;
+  --line: #344044;
+  --text: #edf3f2;
+  --muted: #9aa9aa;
+  --accent: #2fd6a3;
+  --on-accent: #06231a;
+  --danger: #ff7068;
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --surface: #fbfcfb;
+  --raised: #eef2f1;
+  --hover: #e0e7e5;
+  --line: #cfd9d6;
+  --text: #182322;
+  --muted: #5b6b69;
+  --accent: #0a8f69;
+  --on-accent: #ffffff;
+  --danger: #c93830;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: transparent; overflow: hidden; }
+body { font: 500 13px/1.4 "Segoe UI Variable Text", "Segoe UI", sans-serif; color: var(--text); user-select: none; -webkit-user-drag: none; }
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; touch-action: manipulation; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+svg { display: block; width: 20px; height: 20px; }

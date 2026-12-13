@@ -1,0 +1,53 @@
+{
+  "name": "fatihx",
+  "productName": "FatihX",
+  "version": "1.0.0",
+  "description": "Akıllı tahtalar ve bilgisayarlar için modern ekran kalemi: çizim, şekil, GIF ve sticker.",
+  "type": "module",
+  "main": "src/main.js",
+  "license": "GPL-3.0-or-later",
+  "author": "Vanti-png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vanti-png/FatihX.git"
+  },
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test",
+    "assets": "node scripts/build-icons.js && node scripts/build-stickers.js && electron scripts/build-app-icon.js",
+    "dist": "electron-builder --win --publish never"
+  },
+  "build": {
+    "appId": "io.github.vantipng.fatihx",
+    "files": [
+      "src/**/*",
+      "LICENSE",
+      "THIRD-PARTY.md"
+    ],
+    "electronLanguages": [
+      "tr",
+      "en-US"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "license": "LICENSE",
+      "artifactName": "FatihX-Kurulum-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "FatihX-Portable-${version}.${ext}"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "lucide-static": "^1.91.0"
+  }
+}
