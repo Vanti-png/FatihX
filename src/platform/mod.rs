@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! İşletim sistemine özgü her şey bu sınırın arkasındadır: pencere, girdi, ekran görüntüsü, dosya seçme, indirme.
-use std::{path::PathBuf, sync::Arc};
+use crate::sites::follow;
+use std::{net::ToSocketAddrs, path::PathBuf, sync::Arc};
 use tiny_skia::Pixmap;
 
 #[cfg(windows)]
@@ -81,6 +82,12 @@ pub trait Host {
     fn cursor(&mut self, win: Win, cursor: Cursor);
     fn mouse(&self) -> [f32; 2];
     fn capture(&mut self, area: Area) -> Result<Pixmap, String>;
+}
+
+/// Yalnızca internetteki adreslerden indirir: ne adresin kendisi ne de yönlendirdiği yer yerel ağı gösterebilir.
+pub fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let resolve = |to: &crate::sites::Target| (to.host.as_str(), to.port).to_socket_addrs().map(|all| all.map(|a| a.ip()).collect()).unwrap_or_default();
+    follow(url, resolve, |to, ips| request(to, ips, max))
 }
 
 /// Sayaç bitince çalan altı bip, 22050 Hz 16 bit WAV.

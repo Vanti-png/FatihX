@@ -2,8 +2,8 @@
 //! Windows katmanı: saydam pencereler, fare/parmak/kalem, tepsi simgesi, dosya penceresi, indirme.
 //! Windows 8 ve sonrasına özgü işlevler çalışırken aranır; bulunmazsa program Windows 7'de de açılır.
 use super::*;
-use crate::app::App;
-use std::{cell::RefCell, ffi::{c_void, OsString}, mem::{size_of, zeroed}, os::windows::{ffi::OsStringExt, process::CommandExt}, ptr::{null, null_mut}, sync::OnceLock, time::{Duration, Instant}};
+use crate::{app::App, sites::{is_local_ip, Reply, Target, LOCAL}};
+use std::{cell::RefCell, ffi::{c_void, OsString}, mem::{size_of, zeroed}, os::windows::{ffi::OsStringExt, process::CommandExt}, net::IpAddr, ptr::{null, null_mut}, sync::{atomic::{AtomicBool, Ordering::Relaxed}, OnceLock}, time::{Duration, Instant}};
 use windows_sys::{core::*, Win32::{
     Foundation::*, Graphics::Gdi::*, Media::Audio::*, Networking::WinHttp::*,
     System::{Com::*, LibraryLoader::*, SystemInformation::GetLocalTime, Threading::*},
@@ -508,17 +508,26 @@ pub fn file_dialog(ask: FileAsk) -> Option<Vec<PathBuf>> {
 
 struct Web(*mut c_void);
 impl Drop for Web { fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } } }
-/// Sistem vekil sunucusu ve sertifikalarıyla indirir; okul ağlarında da çalışır.
-pub fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
+/// Ad denetlendikten sonra yerel bir IP'ye çevrilirse (DNS rebinding) bağlantıyı istek gitmeden keser.
+/// Vekil sunucu kullanılırken çözülen ad vekilin adıdır; o yerel ağda olabilir.
+struct Guard { host: String, direct: AtomicBool, blocked: AtomicBool }
+unsafe extern "system" fn guard(request: *mut c_void, context: usize, status: u32, info: *mut c_void, _: u32) {
+    if context == 0 || info.is_null() { return; }
+    let (g, info) = (&*(context as *const Guard), info as *const u16);
+    let text = from_wide(std::slice::from_raw_parts(info, (0..).take_while(|i| *info.add(*i) != 0).count()));
+    let text = text.trim_matches(['[', ']']);
+    if status == WINHTTP_CALLBACK_STATUS_RESOLVING_NAME { g.direct.store(text.eq_ignore_ascii_case(&g.host), Relaxed); }
+    if status == WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER && g.direct.load(Relaxed) {
+        let local = text.split('%').next().and_then(|ip| ip.parse().ok()).is_some_and(is_local_ip);
+        if local && !g.blocked.swap(true, Relaxed) { WinHttpCloseHandle(request); }
+    }
+}
+/// Sistem vekil sunucusu ve sertifikalarıyla tek istek yapar; okul ağlarında da çalışır.
+pub fn request(to: &Target, _: &[IpAddr], max: usize) -> Result<Reply, String> {
     let fail = || "İndirilemedi. İnternet bağlantısını kontrol et.".to_string();
     let open = |h: *mut c_void| if h.is_null() { Err(fail()) } else { Ok(Web(h)) };
     unsafe {
-        let address = wide(url);
-        let (mut host, mut path) = (vec![0u16; 256], vec![0u16; 8192]);
-        let mut c: URL_COMPONENTS = zeroed();
-        c.dwStructSize = size_of::<URL_COMPONENTS>() as u32;
-        (c.lpszHostName, c.dwHostNameLength, c.lpszUrlPath, c.dwUrlPathLength) = (host.as_mut_ptr(), 256, path.as_mut_ptr(), 8192);
-        if WinHttpCrackUrl(address.as_ptr(), 0, 0, &mut c) == 0 { return Err("Bağlantı geçersiz.".into()); }
+        let (host, path) = (wide(&to.name()), wide(&to.path));
         // Otomatik vekil ayarı Windows 8.1 ile geldi; eskisinde sistem varsayılanına düşülür.
         let session = [WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY].into_iter().map(|kind| WinHttpOpen(w!("FatihX/2.0"), kind, null(), null(), 0)).find(|h| !h.is_null());
         let session = open(session.unwrap_or(null_mut()))?;
@@ -527,19 +536,34 @@ pub fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
             WinHttpSetOption(session.0, WINHTTP_OPTION_SECURE_PROTOCOLS, (&tls as *const u32).cast(), 4);
         }
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 20_000);
-        let connection = open(WinHttpConnect(session.0, host.as_ptr(), c.nPort, 0))?;
-        let secure = if c.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS { WINHTTP_FLAG_SECURE } else { 0 };
-        let request = open(WinHttpOpenRequest(connection.0, w!("GET"), path.as_ptr(), null(), null(), null(), secure))?;
+        let connection = open(WinHttpConnect(session.0, host.as_ptr(), to.port, 0))?;
+        // İstekten önce tanımlanır ki ondan sonra silinsin.
+        let seen = Box::new(Guard { host: to.host.clone(), direct: AtomicBool::new(false), blocked: AtomicBool::new(false) });
+        let request = open(WinHttpOpenRequest(connection.0, w!("GET"), path.as_ptr(), null(), null(), null(), if to.https { WINHTTP_FLAG_SECURE } else { 0 }))?;
+        // Yönlendirmeyi `follow` izler; otomatik izleme kapatılamazsa istek yapılmaz.
+        if WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&WINHTTP_OPTION_REDIRECT_POLICY_NEVER as *const u32).cast(), 4) == 0 { return Err(fail()); }
+        WinHttpSetStatusCallback(request.0, Some(guard), WINHTTP_CALLBACK_STATUS_RESOLVING_NAME | WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER, 0);
         let accept = w!("Accept: image/*,text/html;q=0.9,*/*;q=0.5");
-        if WinHttpSendRequest(request.0, accept, u32::MAX, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 { return Err(fail()); }
+        let done = WinHttpSendRequest(request.0, accept, u32::MAX, null(), 0, 0, &*seen as *const Guard as usize) != 0 && WinHttpReceiveResponse(request.0, null_mut()) != 0;
+        if seen.blocked.load(Relaxed) {
+            // İstek geri çağrıda kapandı; geç kalmış bir bildirim gelebileceği için `seen` bellekte bırakılır.
+            std::mem::forget((request, seen));
+            return Err(LOCAL.into());
+        }
+        if !done { return Err(fail()); }
         let (mut status, mut size) = (0u32, 4u32);
         WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), (&mut status as *mut u32).cast(), &mut size, null_mut());
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let mut next = vec![0u16; 8192];
+            let mut size = next.len() as u32 * 2;
+            if WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, null(), next.as_mut_ptr().cast(), &mut size, null_mut()) != 0 { return Ok(Reply::Moved(from_wide(&next))); }
+        }
         if status != 200 { return Err(format!("Site bu bağlantıyı vermedi (hata {status}).")); }
         let (mut out, mut buf) = (vec![], vec![0u8; 65536]);
         loop {
             let mut n = 0;
             if WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 { return Err(fail()); }
-            if n == 0 { return Ok(out); }
+            if n == 0 { return Ok(Reply::Body(out)); }
             out.extend(&buf[..n as usize]);
             if out.len() > max { return Err("Görsel 40 MB sınırını aşıyor.".into()); }
         }
@@ -556,4 +580,24 @@ pub fn gif_window(url: &str, auto: bool, dir: &std::path::Path) -> Result<Option
     let out = std::process::Command::new(exe).args(["--gif", url, if auto { "auto" } else { "pick" }]).arg(dir).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err("GIF penceresi açılamadı. Microsoft Edge WebView2 kurulu olmalı.".into()); }
     Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+#[cfg(test)]
+#[test] fn yerele_cozulen_ada_istek_gitmez() {
+    // "localhost" burada, ilk denetimden geçtikten sonra yerel IP'ye çevrilen bir alan adının yerini tutar.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    for host in ["localhost", "127.0.0.1", "[::1]"].repeat(5) {
+        let to = Target::parse(&format!("http://{host}:{port}/")).unwrap();
+        assert_eq!(request(&to, &[], 100).err().as_deref(), Some(LOCAL), "{host}");
+    }
+    // Bağlantı kurulmaya başlamış olabilir, ama istek gitmeden kapanır.
+    server.set_nonblocking(true).unwrap();
+    while let Ok((mut c, _)) = server.accept() {
+        c.set_nonblocking(false).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = vec![];
+        let _ = std::io::Read::read_to_end(&mut c, &mut got);
+        assert_eq!(String::from_utf8_lossy(&got), "");
+    }
 }

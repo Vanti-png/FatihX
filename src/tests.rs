@@ -268,13 +268,57 @@ impl Rig {
     r.app.add_bytes(&crate::media::tests::gif(), None);
     r.app.save_settings();
     let file = r.dir.join("ayarlar.json");
-    assert!(std::fs::read_to_string(&file).unwrap().contains("media/") && !r.dir.join("ayarlar.json.yeni").exists());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("media/"));
+    assert!(!std::fs::read_dir(&r.dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().ends_with(".yeni")));
     std::fs::write(&file, b"{\"library\": [").unwrap();
     let fake = Rc::new(RefCell::new(Fake::default()));
     fake.borrow_mut().layers = WINS.iter().map(|_| Layer { area: [0; 4], shown: false, pic: Pixmap::new(1, 1).unwrap() }).collect();
     let app = App::new(Box::new(FakeHost(fake)), Arc::new(|| {}), r.dir.clone());
     assert_eq!(app.st.library, r.app.st.library);
     assert!(app.media.path(&app.st.library[0]).exists() && r.dir.join("ayarlar.json.bak").exists());
+}
+
+/// `pages`: her sayfadaki görsel adları.
+fn project(r: &Rig, pages: &[Vec<String>], media: &[(String, Vec<u8>)]) -> PathBuf {
+    use base64::{prelude::BASE64_STANDARD, Engine};
+    let pages: Vec<_> = pages.iter().map(|p| serde_json::json!({ "bg": "white", "objects": p.iter().map(|s| serde_json::json!({ "type": "media", "src": s, "x": 0, "y": 0, "w": 5000, "h": 5000 })).collect::<Vec<_>>() })).collect();
+    let media: serde_json::Map<_, _> = media.iter().map(|(n, d)| (n.clone(), BASE64_STANDARD.encode(d).into())).collect();
+    let file = r.dir.join("deneme.fatihx");
+    std::fs::write(&file, serde_json::json!({ "app": "FatihX", "version": 1, "pages": pages, "media": media }).to_string()).unwrap();
+    file
+}
+#[test] fn calisma_acilirken_gorseller_bellekte_birikmez() {
+    let mut r = Rig::new("birikme");
+    let png = |c: u8| { let mut p = Pixmap::new(300, 300).unwrap(); p.fill(Color::from_rgba8(c, 0, 0, 255)); p.encode_png().unwrap() };
+    let mut media: Vec<_> = (0..6).map(|i| (format!("media/{i}.png"), png(i))).collect();
+    let mut bad = png(99);
+    bad.truncate(60);
+    media.push(("media/bozuk.png".into(), bad));
+    let use_of = |i: &str| format!("media/{i}.png");
+    let file = project(&r, &[vec![use_of("0"), use_of("bozuk")], vec![use_of("1")], vec![use_of("2")]], &media);
+    r.app.open_project(&file).unwrap();
+    assert_eq!(r.app.media.cached(), 0, "görseller ancak çizilince belleğe gelir");
+    // Kullanılmayan üç görsel ve bozuk olan diskte de durmaz.
+    assert_eq!(std::fs::read_dir(r.dir.join("media")).unwrap().count(), 3);
+    r.app.tick();
+    assert!(r.alpha(100, 100) == 255 && r.app.media.cached() == 2);
+    r.app.export_pdf(&r.dir.join("a.pdf")).unwrap();
+    assert!(r.app.media.cached() <= 2);
+}
+#[test] fn bellege_sigmayacak_calisma_acilmaz() {
+    let mut r = Rig::new("dev");
+    let svg = |i: usize| (format!("media/{i}.svg"), format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"><!--{i}--></svg>").into_bytes());
+    let media: Vec<_> = (0..=MAX_MEDIA).map(svg).collect();
+    let names: Vec<_> = media.iter().map(|m| m.0.clone()).collect();
+    // Her biri ekranda 16 MB tutar: sayfalara dağılınca açılır, tek sayfada açılmaz.
+    let file = project(&r, &[names[..20].to_vec(), names[20..40].to_vec(), names[40..60].to_vec()], &media);
+    r.app.open_project(&file).unwrap();
+    assert_eq!(r.app.board.pages.len(), 3);
+    let file = project(&r, &[names[..140].to_vec()], &media);
+    assert!(r.app.open_project(&file).unwrap_err().contains("belleğe sığmayacak"));
+    let file = project(&r, &names.chunks(50).map(<[_]>::to_vec).collect::<Vec<_>>(), &media);
+    assert!(r.app.open_project(&file).unwrap_err().contains("çok fazla"));
+    assert_eq!(r.app.board.pages.len(), 3, "açılamayan çalışma tahtadakini bozmaz");
 }
 
 #[test] fn gorseli_silinmis_calisma_yine_kaydedilir() {
@@ -319,6 +363,11 @@ impl Rig {
     let data = download("https://raw.githubusercontent.com/Vanti-png/FatihX/main/LICENSE", 1 << 20).unwrap();
     assert!(String::from_utf8(data).unwrap().contains("GNU GENERAL PUBLIC LICENSE"));
     assert!(download("https://github.com/Vanti-png/boyle-bir-sey-yok", 1 << 20).unwrap_err().contains("404"));
+    // http'den https'e, oradan başka bir sunucuya yönlendirilir.
+    let data = download("http://github.com/Vanti-png/FatihX/raw/main/LICENSE", 1 << 20).unwrap();
+    assert!(String::from_utf8(data).unwrap().contains("GNU GENERAL PUBLIC LICENSE"));
+    // Herkese açık bu ad 127.0.0.1'e çözülür.
+    assert_eq!(download("http://localtest.me/", 1 << 20).unwrap_err(), crate::sites::LOCAL);
 }
 
 /// docs/ekran.png buradan üretilir.

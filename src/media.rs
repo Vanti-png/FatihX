@@ -145,6 +145,9 @@ fn sticker_layers(g: &Gfx, svg: &str, px: f32) -> Vec<Layer> {
 }
 const STICKER_STEP: Duration = Duration::from_millis(50);
 
+/// SVG'nin ekranda `px` piksel görünen uzun kenarı için çizildiği boyut.
+pub fn svg_side(px: f32) -> u32 { (px.ceil() as u32).clamp(1, 2048).next_multiple_of(64) }
+
 /// Görselin ilerletildiği yer; tahta ile panel birbirinin zamanlamasını bozmaz.
 #[derive(Clone, Copy)]
 pub enum Place { Board, Panel }
@@ -187,6 +190,18 @@ impl Media {
         }
         self.players.get_mut(src).unwrap()
     }
+    /// Görseli bellekte tutmadan açmayı dener. Açılmış hâlinin bayt boyutunu döner; SVG'ler çizildikleri boyutta yer kapladığı için `Some(None)`.
+    pub fn probe(&self, g: &Gfx, src: &str) -> Option<Option<u64>> {
+        match self.open(g, src)? {
+            Player::Still(p) => Some(Some(p.data().len() as u64)),
+            // Çözücü bir önceki kareyi de saklar.
+            Player::Anim(a) => Some(Some((a.pic.data().len() * 2 + a.bytes.len()) as u64)),
+            Player::Svg { .. } | Player::Sticker => Some(None),
+            Player::Broken => None,
+        }
+    }
+    #[cfg(test)]
+    pub fn cached(&self) -> usize { self.players.len() }
     /// Görselin özgün boyutu; açılamıyorsa None.
     pub fn size(&mut self, g: &Gfx, src: &str) -> Option<(f32, f32)> {
         match self.player(g, src) {
@@ -241,7 +256,7 @@ impl Media {
             Player::Still(p) => put(pm, p.as_ref()),
             Player::Anim(a) => put(pm, a.pic.as_ref()),
             Player::Svg { tree, pic, side } => {
-                let want = (px.ceil() as u32).clamp(1, 2048).next_multiple_of(64);
+                let want = svg_side(px);
                 if *side != want {
                     *side = want;
                     let s = tree.size();

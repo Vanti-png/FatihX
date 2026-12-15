@@ -3,7 +3,7 @@
 use crate::{board::*, edit::*, geometry::*, gfx::*, media::{self, sniff, Media, MAX_IMAGE}, panels::*, pdf, platform::*, search::{Search, Want}, sites, state::*, ui::*};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::{Path, PathBuf}, rc::Rc, sync::mpsc::{channel, Receiver, Sender}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, rc::Rc, sync::mpsc::{channel, Receiver, Sender}, time::{Duration, Instant}};
 use tiny_skia::Pixmap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,13 +42,39 @@ const SMALL: [Win; 5] = [Win::Bar, Win::Panel, Win::Timer, Win::Knob, Win::Tip];
 /// 32 bit programın kullanabildiği bellek sınırlıdır; büyük çalışma orada programı çökertirdi.
 const MAX_PROJECT: u64 = if cfg!(target_pointer_width = "32") { 150 } else { 400 } * 1024 * 1024;
 
+/// Bir çalışmadaki farklı görsel sayısı ve bir sayfadaki görsellerin bellekte kaplayabileceği yer.
+/// Küçücük bir dosya açılınca gigabaytlarca yer tutan görseller taşıyabilir.
+pub const MAX_MEDIA: usize = 2000;
+const MAX_PAGE_MEDIA: u64 = if cfg!(target_pointer_width = "32") { 800 } else { 2048 } * 1024 * 1024;
+
+/// Yeni bir dosya açar. Var olan dosyaya veya bağlantıya (symlink) dokunmaz; ad doluysa sıradaki denenir.
+fn create_new(file: &Path, mut name: impl FnMut() -> String) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Yalnızca sahibinin okuyabildiği bir dosya, üzerine kaydedilince herkese açılmasın.
+        if let Some(old) = std::fs::symlink_metadata(file).ok().filter(|m| m.is_file()) { open.mode(old.mode() & 0o666); }
+    }
+    let mut tries = 0;
+    loop {
+        let new = file.with_file_name(name());
+        tries += 1;
+        match open.open(&new) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => {}
+            f => return Ok((f?, new)),
+        }
+    }
+}
 /// Dosyayı önce yanına yazıp sonra yerine geçirir: elektrik kesilse de eskisi ya da yenisi sağlam kalır.
 fn write_safely(file: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut name = file.as_os_str().to_owned();
-    name.push(".yeni");
-    let new = PathBuf::from(name);
-    let done = (|| { let mut f = std::fs::File::create(&new)?; f.write_all(data)?; f.sync_all()?; drop(f); std::fs::rename(&new, file) })();
+    use std::{hash::{BuildHasher, RandomState}, io::Write};
+    // Ad önceden bilinemez; ortak klasörde başkası aynı adla tuzak kuramaz.
+    let (mut f, new) = create_new(file, || format!(".fatihx-{:016x}.yeni", RandomState::new().hash_one(std::process::id())))?;
+    let done = f.write_all(data).and_then(|_| f.sync_all());
+    drop(f);
+    let done = done.and_then(|_| std::fs::rename(&new, file));
     if done.is_err() { let _ = std::fs::remove_file(&new); }
     done
 }
@@ -666,7 +692,7 @@ impl App {
             Msg::Found(url, list) => self.found(url, list),
             Msg::Picture(want, data) => self.picture(want, data),
             Msg::Page(url, Err(_)) => { self.downloads -= 1; self.open_gifs(url, true); }
-            Msg::Image(data) | Msg::Page(_, data) => { self.downloads -= 1; let r = data.and_then(|d| self.store(&d, true)).map(|s| vec![s]); self.place_all(r); }
+            Msg::Image(data) | Msg::Page(_, data) => { self.downloads -= 1; let r = data.and_then(|d| self.store(&d)).map(|s| vec![s]); self.place_all(r); }
             Msg::Gif(picked) => {
                 self.set_busy(false);
                 let auto = std::mem::take(&mut self.auto_gif);
@@ -683,16 +709,23 @@ impl App {
         match list { Ok(l) => for s in l { self.add_media(Src::File(s), None); }, Err(e) => self.toast(&e) }
     }
     pub fn add_bytes(&mut self, data: &[u8], at: Option<Box4>) {
-        match self.store(data, true) { Ok(s) => self.add_media(Src::File(s), at), Err(e) => self.toast(&e) }
+        match self.store(data) { Ok(s) => self.add_media(Src::File(s), at), Err(e) => self.toast(&e) }
     }
-    /// Görseli içeriğinin özetiyle adlandırıp saklar.
-    fn store(&mut self, data: &[u8], to_library: bool) -> Result<String, String> {
+    /// Görseli içeriğinin özetiyle adlandırıp diske yazar; `opens` açılamadığını söylerse dosya geri silinir.
+    fn write_image<T>(&mut self, data: &[u8], opens: impl FnOnce(&mut Media, &Gfx, &str) -> Option<T>) -> Result<(String, T), String> {
         let ext = sniff(data).filter(|_| data.len() <= MAX_IMAGE).ok_or("Bu dosya desteklenen bir görsel değil (GIF, PNG, JPG, WebP, SVG; en çok 40 MB).")?;
         let src = format!("media/{}.{ext}", &sha1_smol::Sha1::from(data).digest().to_string()[..20]);
         let file = self.media.path(&src);
         if !file.exists() { std::fs::write(file, data).map_err(|e| format!("Görsel saklanamadı: {e}"))?; }
-        if self.media.size(&self.g, &src).is_none() { let _ = std::fs::remove_file(self.media.path(&src)); self.media.forget(|s| s != src); return Err("Görsel açılamadı, dosya bozuk olabilir.".into()); }
-        if to_library && !self.st.library.contains(&src) { self.st.library.insert(0, src.clone()); self.settings_changed(); }
+        match opens(&mut self.media, &self.g, &src) {
+            Some(t) => Ok((src, t)),
+            None => { let _ = std::fs::remove_file(self.media.path(&src)); self.media.forget(|s| s != src); Err("Görsel açılamadı, dosya bozuk olabilir.".into()) }
+        }
+    }
+    /// Görseli saklayıp panelin görsel listesine ekler.
+    fn store(&mut self, data: &[u8]) -> Result<String, String> {
+        let (src, _) = self.write_image(data, |m, g, src| m.size(g, src))?;
+        if !self.st.library.contains(&src) { self.st.library.insert(0, src.clone()); self.settings_changed(); }
         Ok(src)
     }
     /// Açılanları döner; bazıları açılamadıysa bunu bildirir, hiçbiri açılmadıysa hata verir.
@@ -700,7 +733,7 @@ impl App {
         let (mut good, mut bad) = (vec![], vec![]);
         for f in files {
             let one = if std::fs::metadata(f).is_ok_and(|m| m.len() > MAX_IMAGE as u64) { Err("Görsel 40 MB sınırını aşıyor.".into()) }
-                else { std::fs::read(f).map_err(|e| format!("Dosya okunamadı: {e}")).and_then(|d| self.store(&d, true)) };
+                else { std::fs::read(f).map_err(|e| format!("Dosya okunamadı: {e}")).and_then(|d| self.store(&d)) };
             match one { Ok(s) => good.push(s), Err(e) => bad.push(e) }
         }
         match bad.len() {
@@ -767,7 +800,7 @@ impl App {
         let pic = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()).ok_or("Panodaki görsel okunamadı.")?;
         let mut png = vec![];
         pic.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        self.store(&png, true).map(|s| vec![s])
+        self.store(&png).map(|s| vec![s])
     }
     fn capture(&mut self) -> Result<Pixmap, String> {
         self.finish_note();
@@ -796,6 +829,8 @@ impl App {
         let mut sheets = vec![];
         for i in 0..self.board.pages.len() {
             let pic = self.page_image(i);
+            // Bütün sayfaların görselleri aynı anda bellekte durmasın.
+            self.forget_media();
             let rgb: Vec<u8> = pic.data().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
             let (mut jpeg, width, height) = (vec![], pic.width(), pic.height());
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92).encode(&rgb, width, height, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
@@ -805,7 +840,7 @@ impl App {
     }
     /// Diskten silinmiş görseller atlanır; kaç tane olduğunu döner.
     pub fn save_project(&mut self, file: &Path) -> Result<usize, String> {
-        let (mut media, mut missing) = (serde_json::Map::new(), std::collections::HashSet::new());
+        let (mut media, mut missing) = (serde_json::Map::new(), HashSet::new());
         for o in self.board.pages.iter().flat_map(|p| &p.objects) {
             if let Kind::Media { src: Src::File(f), .. } = &o.kind {
                 if f.starts_with("media/") && !media.contains_key(f) {
@@ -816,6 +851,7 @@ impl App {
                 }
             }
         }
+        if media.len() > MAX_MEDIA { return Err(format!("Bir çalışmada en çok {MAX_MEDIA} farklı görsel olabilir.")); }
         let pages: Vec<Value> = self.board.pages.iter().map(|p| json!({ "bg": p.bg, "objects": p.objects.iter().map(|o| o.to_json()).collect::<Vec<_>>() })).collect();
         let text = json!({ "app": "FatihX", "version": 1, "pages": pages, "media": media }).to_string();
         if text.len() as u64 > MAX_PROJECT { return Err("Çalışma çok büyük. Birkaç GIF veya sayfa silip yeniden dene.".into()); }
@@ -828,13 +864,19 @@ impl App {
         let mut project: Value = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, open)).unwrap_or(Value::Null);
         let images = project["media"].take();
         let list = project["pages"].as_array().filter(|p| project["app"] == "FatihX" && !p.is_empty()).ok_or("Bu dosya geçerli bir FatihX çalışması değil.")?;
+        // Sayfalarda kullanılmayan görseller hiç açılmaz.
+        let used: HashSet<&str> = list.iter().flat_map(|p| p["objects"].as_array().into_iter().flatten()).filter_map(|o| o["src"].as_str()).collect();
         // Görsel adları dosyadaki ada değil içeriğe göre yeniden üretilir.
-        let (mut renamed, mut broken) = (HashMap::new(), 0);
+        let (mut renamed, mut sizes, mut broken) = (HashMap::new(), HashMap::new(), 0);
         if let Value::Object(images) = images {
-            // Her görselin metni işlendikçe bellekten düşer.
-            for (name, data) in images {
-                let data = data.as_str().and_then(|s| BASE64_STANDARD.decode(s).ok()).ok_or(());
-                match data.and_then(|d| self.store(&d, false).map_err(|_| ())) { Ok(src) => { renamed.insert(name, src); } Err(()) => broken += 1 }
+            if images.keys().filter(|n| used.contains(n.as_str())).count() > MAX_MEDIA { return Err("Çalışmada çok fazla görsel var.".into()); }
+            // Her görselin metni işlendikçe, açılmış hâli de denendikten hemen sonra bellekten düşer.
+            for (name, data) in images.into_iter().filter(|i| used.contains(i.0.as_str())) {
+                let data = data.as_str().and_then(|s| BASE64_STANDARD.decode(s).ok());
+                match data.and_then(|d| self.write_image(&d, |m, g, src| m.probe(g, src)).ok()) {
+                    Some((src, size)) => { sizes.insert(src.clone(), size); renamed.insert(name, src); }
+                    None => broken += 1,
+                }
             }
         }
         let mut pages = vec![];
@@ -846,10 +888,78 @@ impl App {
                 if let Kind::Media { src: Src::File(f), at } = &o.kind { if let Some(n) = renamed.get(f) { let (t, at) = (o.t, *at); o = Obj::new(id, [0; 3], 1., Kind::Media { src: Src::File(n.clone()), at }); o.t = t; } }
                 page.objects.push(Rc::new(o));
             }
+            // Sayfa açılınca içindeki bütün görseller birlikte belleğe gelir.
+            let mut need: HashMap<&str, u64> = HashMap::new();
+            for o in &page.objects {
+                let Kind::Media { src: Src::File(f), at } = &o.kind else { continue };
+                let Some(size) = sizes.get(f) else { continue };
+                let size = size.unwrap_or_else(|| media::svg_side((at[2] - at[0]).max(at[3] - at[1]) * o.t.s * self.screen.scale).pow(2) as u64 * 4);
+                let n = need.entry(f).or_default();
+                *n = size.max(*n);
+            }
+            if need.values().sum::<u64>() > MAX_PAGE_MEDIA { return Err("Bu çalışmanın bir sayfasındaki görseller belleğe sığmayacak kadar büyük.".into()); }
             pages.push(page);
         }
         self.load_pages(pages);
         if broken > 0 { self.toast(&format!("Dosyadaki {broken} görsel açılamadı.")); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fatihx-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn names(dir: &Path) -> Vec<String> {
+        let mut all: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+    #[test] fn kaydetme_yarim_dosya_birakmaz() {
+        let dir = folder("kayit");
+        let file = dir.join("a.pdf");
+        std::fs::write(dir.join("a.pdf.yeni"), "başkasının").unwrap();
+        for text in ["bir", "iki"] { write_safely(&file, text.as_bytes()).unwrap(); assert_eq!(std::fs::read_to_string(&file).unwrap(), text); }
+        // Yerine geçirme başarısız olunca yalnızca kendi geçici dosyası silinir.
+        std::fs::create_dir_all(dir.join("klasor/dolu")).unwrap();
+        assert!(write_safely(&dir.join("klasor"), b"x").is_err());
+        assert_eq!(names(&dir), ["a.pdf", "a.pdf.yeni", "klasor"]);
+        assert_eq!(std::fs::read_to_string(dir.join("a.pdf.yeni")).unwrap(), "başkasının");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn dolu_ad_atlanir() {
+        let dir = folder("dolu");
+        std::fs::write(dir.join("0"), "eski").unwrap();
+        let mut n = -1;
+        let (_, new) = create_new(&dir.join("a"), || { n += 1; n.to_string() }).unwrap();
+        assert_eq!(new, dir.join("1"));
+        assert_eq!(create_new(&dir.join("a"), || "0".into()).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(dir.join("0")).unwrap(), "eski");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(unix)]
+    #[test] fn symlink_izlenmez() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = folder("symlink");
+        let (file, victim) = (dir.join("a.pdf"), dir.join("kurban"));
+        std::fs::write(&victim, "önemli").unwrap();
+        symlink(&victim, dir.join("a.pdf.yeni")).unwrap();
+        symlink(dir.join("yok"), dir.join("bos")).unwrap();
+        write_safely(&file, b"pdf").unwrap();
+        for trap in ["a.pdf.yeni", "bos"] { assert!(create_new(&file, || trap.into()).is_err()); }
+        assert!(!dir.join("yok").exists());
+        // Hedefin kendisi bağlantıysa gösterdiği dosya değil bağlantı değişir.
+        symlink(&victim, dir.join("b.pdf")).unwrap();
+        write_safely(&dir.join("b.pdf"), b"pdf").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "önemli");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_safely(&file, b"yeni").unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
