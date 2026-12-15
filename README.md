@@ -22,8 +22,6 @@ Pardus'ta kurmak için dosyaya çift tıkla ya da:
 sudo apt install ./fatihx_*_amd64.deb
 ```
 
-Ekran kartı hızlandırması ve tarayıcı motoru gerektirmez; çizimi işlemci yapar. Electron ile yazılmış 1.x sürümü kuruluysa önce onu kaldır. Ayarların ve eklediğin görseller korunur.
-
 ## Özellikler
 
 - **Kalemler:** kalem, basınca veya hıza duyarlı fırça, fosforlu, kendiliğinden kaybolan lazer. 24 hazır renk ve özel renk.
