@@ -2,9 +2,9 @@
 //! Linux katmanı. X11 ile doğrudan konuşur; Wayland oturumunda XWayland üzerinden çalışır.
 //! Dosya penceresi, indirme ve ses için sistemdeki zenity, curl ve paplay gibi programlar kullanılır.
 use super::{beep_wav, Area, Button, Event, FileAsk, Host, Key, Phase, Pointer, Screen, Win, WINS};
-use crate::app::App;
+use crate::{app::App, sites::{Reply, Target}};
 use std::{
-    collections::HashMap, path::PathBuf, io::{Read, Write}, os::{fd::AsRawFd, unix::net::{UnixListener, UnixStream}}, path::Path, process::{Child, Command, Stdio},
+    collections::HashMap, net::IpAddr, path::PathBuf, io::{Read, Write}, os::{fd::AsRawFd, unix::net::{UnixListener, UnixStream}}, path::Path, process::{Child, Command, Stdio},
     rc::Rc, time::{Duration, Instant},
 };
 use x11rb::{
@@ -587,21 +587,58 @@ pub fn file_dialog(ask: FileAsk) -> Option<Vec<PathBuf>> {
     (!files.is_empty()).then_some(files)
 }
 
-/// Sistemin vekil sunucusu ve sertifikalarıyla indirir.
-pub fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let curl = ["-fsSL", "--connect-timeout", "10", "--max-time", "60", "--max-redirs", "8", "--proto", "=http,https", "--proto-redir", "=http,https", "-A", "FatihX/2.0", "-H", "Accept: image/*,text/html;q=0.9,*/*;q=0.5", "--", url];
-    let spawn = |program: &str, args: &[&str]| Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = spawn("curl", &curl).or_else(|_| spawn("wget", &["-nv", "-O", "-", "--tries=1", "--timeout=20", "--max-redirect=8", "-U", "FatihX/2.0", "--", url])).map_err(|_| "İndirmek için curl kurulu olmalı.")?;
+/// Sistemin vekil sunucusu ve sertifikalarıyla tek istek yapar.
+pub fn request(to: &Target, ips: &[IpAddr], max: usize) -> Result<Reply, String> {
+    // Adı bu bilgisayar çözemediyse bağlantıyı ancak vekil sunucu kurabilir. Vekil de yoksa denetlenmemiş bir IP'ye gidilmesin.
+    let proxy: &[&str] = if to.https { &["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] } else { &["http_proxy", "all_proxy", "ALL_PROXY"] };
+    if ips.is_empty() && !proxy.iter().any(|v| std::env::var_os(v).is_some_and(|p| !p.is_empty())) { return Err(OFFLINE.into()); }
+    fetch("curl", to, ips, max).or_else(|| fetch("wget", to, ips, max)).ok_or("İndirmek için curl kurulu olmalı.")?
+}
+const OFFLINE: &str = "İndirilemedi. İnternet bağlantısını kontrol et.";
+/// Program kurulu değilse None. curl denetlenen IP'lere bağlanır; wget'te bunun karşılığı olmadığı için adı kendisi yeniden çözer.
+fn fetch(program: &str, to: &Target, ips: &[IpAddr], max: usize) -> Option<Result<Reply, String>> {
+    let url = format!("{}://{}:{}{}", if to.https { "https" } else { "http" }, to.name(), to.port, to.path);
+    let curl = program == "curl";
+    let mut run = Command::new(program);
+    if curl {
+        // Durum kodu ve yönlendirilen adres, çıktının sonuna ayrı bir satır olarak eklenir.
+        run.args(["-fsSg", "--no-location", "--connect-timeout", "10", "--max-time", "60", "--proto", "=http,https", "-A", "FatihX/2.0", "-H", "Accept: image/*,text/html;q=0.9,*/*;q=0.5", "-w", "\\n%{http_code} %{redirect_url}"]);
+        if !ips.is_empty() && to.host.parse::<IpAddr>().is_err() {
+            let ips: Vec<String> = ips.iter().map(|ip| if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() }).collect();
+            run.args(["--resolve", &format!("{}:{}:{}", to.host, to.port, ips.join(","))]);
+        }
+    } else { run.args(["-nv", "-S", "-O", "-", "--tries=1", "--timeout=20", "--max-redirect=0", "-U", "FatihX/2.0"]); }
+    let mut child = run.args(["--", &url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    Some(read_reply(&mut child, curl, max))
+}
+fn read_reply(child: &mut Child, curl: bool, max: usize) -> Result<Reply, String> {
+    let big = || Err("Görsel 40 MB sınırını aşıyor.".into());
+    // curl'ün son satırı için pay.
+    let limit = max + 16 * 1024;
     // Hata çıktısı ayrı okunur; dolarsa indirme takılırdı.
     let errors = child.stderr.take().map(|e| std::thread::spawn(move || { let mut text = vec![]; let _ = e.take(1 << 16).read_to_end(&mut text); text }));
     let mut data = vec![];
-    let read = child.stdout.take().map(|o| o.take(max as u64 + 1).read_to_end(&mut data));
-    if data.len() > max { let _ = child.kill(); let _ = child.wait(); return Err("Görsel 40 MB sınırını aşıyor.".into()); }
+    let read = child.stdout.take().map(|o| o.take(limit as u64 + 1).read_to_end(&mut data));
+    if data.len() > limit { let _ = child.kill(); let _ = child.wait(); return big(); }
     let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() && matches!(read, Some(Ok(_))) { return Ok(data); }
-    let text = String::from_utf8_lossy(&errors.and_then(|t| t.join().ok()).unwrap_or_default()).to_lowercase();
-    let code = text.split("error").filter_map(|p| p.trim_start_matches([':', ' ']).get(..3)?.parse::<u16>().ok()).find(|c| *c >= 400);
-    Err(code.map_or("İndirilemedi. İnternet bağlantısını kontrol et.".into(), |c| format!("Site bu bağlantıyı vermedi (hata {c}).")))
+    let text = String::from_utf8_lossy(&errors.and_then(|t| t.join().ok()).unwrap_or_default()).into_owned();
+    let last = if curl { data.iter().rposition(|b| *b == b'\n').map(|i| data.split_off(i)).unwrap_or_default() } else { vec![] };
+    let (code, next) = if curl { curl_status(&String::from_utf8_lossy(&last)) } else { wget_status(&text) };
+    if let (301 | 302 | 303 | 307 | 308, Some(next)) = (code, next) { return Ok(Reply::Moved(next)); }
+    if status.success() && matches!(read, Some(Ok(_))) && code < 300 { return if data.len() > max { big() } else { Ok(Reply::Body(data)) }; }
+    Err(if code >= 300 { format!("Site bu bağlantıyı vermedi (hata {code}).") } else { OFFLINE.into() })
+}
+/// curl'ün son satırı: durum kodu ve varsa yönlendirilen adres.
+fn curl_status(line: &str) -> (u16, Option<String>) {
+    let (code, next) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+    (code.parse().unwrap_or(0), Some(next.to_string()).filter(|n| !n.is_empty()))
+}
+/// wget'in hata çıktısına yazdığı yanıt başlıklarından sonuncusu.
+fn wget_status(text: &str) -> (u16, Option<String>) {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let Some(at) = lines.iter().rposition(|l| l.starts_with("HTTP/")) else { return (0, None) };
+    let next = lines[at..].iter().find_map(|l| l.split_once(':').filter(|h| h.0.eq_ignore_ascii_case("location")));
+    (lines[at].split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), next.map(|h| h.1.trim().to_string()))
 }
 
 /// GIF penceresini ayrı bir programda açar; seçilen GIF'in adresini döner.
@@ -611,6 +648,46 @@ pub fn gif_window(url: &str, auto: bool, dir: &Path) -> Result<Option<String>, S
     let out = Command::new(program).args([url, if auto { "auto" } else { "pick" }]).arg(dir).output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err("GIF penceresi açılamadı. libwebkit2gtk-4.1-0 paketi kurulu olmalı.".into()); }
     Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+/// Kurulu olan curl ve wget, bu bilgisayardaki küçük bir sunucuyla denenir.
+#[cfg(test)]
+#[test] fn curl_ve_wget_yonlendirmeyi_izlemez() {
+    use std::{io::{BufRead, BufReader}, net::TcpListener, sync::{Arc, Mutex}};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (port, asked) = (server.local_addr().unwrap().port(), Arc::new(Mutex::new(vec![])));
+    let log = asked.clone();
+    std::thread::spawn(move || for c in server.incoming() {
+        let mut c = c.unwrap();
+        let head: Vec<String> = BufReader::new(&c).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+        let Some(path) = head.first().and_then(|l| l.split(' ').nth(1)) else { continue };
+        log.lock().unwrap().push(path.to_string());
+        let (status, extra, body) = match path { "/git" => ("302 Found", "Location: http://127.0.0.1/gizli\r\n", "x\n1"), "/yok" => ("404 Not Found", "", ""), "/buyuk" => ("200 OK", "", "12345678901"), _ => ("200 OK", "", "bir\niki\n") };
+        let _ = write!(c, "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    });
+    let ip = ["127.0.0.1".parse().unwrap()];
+    for program in ["curl", "wget"] {
+        // curl var olmayan bu ada verilen IP ile bağlanır; wget'e IP'nin kendisi verilir.
+        let host = if program == "curl" { "sabit.example" } else { "127.0.0.1" };
+        let get = |path: &str| fetch(program, &Target::parse(&format!("http://{host}:{port}{path}")).unwrap(), &ip, 10);
+        let Some(first) = get("/a") else { println!("{program} kurulu değil"); continue };
+        assert!(matches!(first, Ok(Reply::Body(b)) if b == b"bir\niki\n"), "{program}");
+        assert!(matches!(get("/git"), Some(Ok(Reply::Moved(to))) if to == "http://127.0.0.1/gizli"), "{program}");
+        assert!(get("/yok").unwrap().err().unwrap().contains("404"), "{program}");
+        assert!(get("/buyuk").unwrap().err().unwrap().contains("sınır"), "{program}");
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/a", "/git", "/yok", "/buyuk"], "{program}");
+    }
+    // Adı çözülemeyen sunucuya vekilsiz istek yapılmaz.
+    if ["http_proxy", "all_proxy", "ALL_PROXY"].iter().all(|v| std::env::var_os(v).is_none()) {
+        assert!(request(&Target::parse(&format!("http://127.0.0.1:{port}/")).unwrap(), &[], 10).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test] fn wget_basliklari_okunur() {
+    let text = "  HTTP/1.1 200 OK\n  Location: yok\n  HTTP/1.1 302 Found\n  Server: x\n  location: https://b.com/a:b\n0 redirections exceeded.";
+    assert_eq!(wget_status(text), (302, Some("https://b.com/a:b".into())));
+    assert_eq!(wget_status("wget: unable to resolve host address"), (0, None));
 }
 
 #[cfg(test)]
