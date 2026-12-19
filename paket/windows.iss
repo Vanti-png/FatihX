@@ -43,3 +43,11 @@ Name: "{userstartup}\FatihX"; Filename: "{app}\FatihX.exe"; Tasks: acilis
 
 [Run]
 Filename: "{app}\FatihX.exe"; Description: "{cm:LaunchProgram,FatihX}"; Flags: nowait postinstall skipifsilent
+; Programın içinden güncellenince yeni sürüm kendiliğinden açılır.
+Filename: "{app}\FatihX.exe"; Flags: nowait runasoriginaluser; Check: Guncelleme
+
+[Code]
+function Guncelleme: Boolean;
+begin
+  Result := ExpandConstant('{param:guncelle|0}') = '1';
+end;

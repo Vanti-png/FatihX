@@ -1,6 +1,6 @@
 [package]
 name = "fatihx"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Akıllı tahtalar ve bilgisayarlar için modern ekran kalemi: çizim, şekil, GIF ve sticker."
@@ -15,6 +15,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 serde_json = "1.0.157"
 sha1_smol = "1.0.1"
+sha2 = "0.11.3"
 tiny-skia = "0.12.0"
 tao = { version = "0.38.0", optional = true }
 wry = { version = "0.58.2", optional = true }

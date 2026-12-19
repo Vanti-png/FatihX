@@ -198,7 +198,7 @@ fn near_line(p: P, n: usize, at: impl Fn(usize) -> P, closed: bool, r: f32) -> b
     if n == 1 { return dist(p, at(0)) <= r; }
     (1..n).any(|i| segment_distance(p, at(i - 1), at(i)) <= r) || (closed && segment_distance(p, at(n - 1), at(0)) <= r)
 }
-fn inside(p: P, pts: &[P]) -> bool {
+pub fn inside(p: P, pts: &[P]) -> bool {
     let Some(mut j) = pts.len().checked_sub(1) else { return false };
     let mut hit = false;
     for i in 0..pts.len() {

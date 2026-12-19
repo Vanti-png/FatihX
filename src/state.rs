@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool { Mouse, Pen, Eraser, Shape, Text, Select }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Panel { Closed, Pen, Color, Eraser, Shape, Text, Sticker, Board, Tools, Settings, AskQuit, AskOpen }
+pub enum Panel { Closed, Pen, Color, Eraser, Shape, Text, Sticker, Board, Tools, Settings, AskQuit, AskOpen, AskUpdate }
 #[derive(Clone, Debug)]
 pub struct State {
     pub tool: Tool, pub last_tool: Tool,
