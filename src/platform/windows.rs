@@ -404,6 +404,7 @@ pub fn run() {
         }
         if !late().aware.is_some_and(|f| f(-4) != 0 || f(-3) != 0) { SetProcessDPIAware(); }
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        crate::update::clean(&data_dir());
         let host = Desktop::new();
         let main = host.wins[0].hwnd;
         shared(|s| s.taskbar = RegisterWindowMessageW(w!("TaskbarCreated")));
@@ -428,6 +429,9 @@ pub fn run() {
         }
         app.save_settings();
         tray(main, NIM_DELETE);
+        // Yeni sürüm ve kurulumu, program hâlâ açık sanmasın.
+        CloseHandle(mutex);
+        if let Some(l) = app.after.take() { l.start(); }
     }
 }
 
@@ -510,21 +514,36 @@ struct Web(*mut c_void);
 impl Drop for Web { fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } } }
 /// Ad denetlendikten sonra yerel bir IP'ye çevrilirse (DNS rebinding) bağlantıyı istek gitmeden keser.
 /// Vekil sunucu kullanılırken çözülen ad vekilin adıdır; o yerel ağda olabilir.
-struct Guard { host: String, direct: AtomicBool, blocked: AtomicBool }
+///
+/// Windows, kesilen bir bağlantıyı havuzda tutup aynı adrese giden sonraki isteğe verebilir. O istekte bağlanma
+/// bildirimi gelmez, IP denetlenemez; `checked` olmadan gönderilmek istenen istek bu yüzden kesilir (`stale`).
+#[derive(Default)]
+struct Guard { host: String, direct: AtomicBool, checked: AtomicBool, blocked: AtomicBool, stale: AtomicBool }
 unsafe extern "system" fn guard(request: *mut c_void, context: usize, status: u32, info: *mut c_void, _: u32) {
-    if context == 0 || info.is_null() { return; }
-    let (g, info) = (&*(context as *const Guard), info as *const u16);
+    if context == 0 { return; }
+    let g = &*(context as *const Guard);
+    let stop = |why: &AtomicBool| if !g.blocked.load(Relaxed) && !g.stale.load(Relaxed) { why.store(true, Relaxed); WinHttpCloseHandle(request); };
+    if status == WINHTTP_CALLBACK_STATUS_SENDING_REQUEST { if !g.checked.load(Relaxed) { stop(&g.stale); } return; }
+    if info.is_null() { return; }
+    let info = info as *const u16;
     let text = from_wide(std::slice::from_raw_parts(info, (0..).take_while(|i| *info.add(*i) != 0).count()));
     let text = text.trim_matches(['[', ']']);
     if status == WINHTTP_CALLBACK_STATUS_RESOLVING_NAME { g.direct.store(text.eq_ignore_ascii_case(&g.host), Relaxed); }
-    if status == WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER && g.direct.load(Relaxed) {
+    if status == WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER {
+        g.checked.store(true, Relaxed);
         let local = text.split('%').next().and_then(|ip| ip.parse().ok()).is_some_and(is_local_ip);
-        if local && !g.blocked.swap(true, Relaxed) { WinHttpCloseHandle(request); }
+        if local && g.direct.load(Relaxed) { stop(&g.blocked); }
     }
 }
 /// Sistem vekil sunucusu ve sertifikalarıyla tek istek yapar; okul ağlarında da çalışır.
 pub fn request(to: &Target, _: &[IpAddr], max: usize) -> Result<Reply, String> {
-    let fail = || "İndirilemedi. İnternet bağlantısını kontrol et.".to_string();
+    // Havuzdan gelen bağlantı kesilince havuzdan da düşer; sonraki deneme yeni bağlantı kurar.
+    (0..8).find_map(|_| attempt(to, max).transpose()).unwrap_or_else(|| Err(FAILED.into()))
+}
+const FAILED: &str = "İndirilemedi. İnternet bağlantısını kontrol et.";
+/// Denetlenmemiş bir bağlantı geldiği için istek gönderilmediyse None.
+fn attempt(to: &Target, max: usize) -> Result<Option<Reply>, String> {
+    let fail = || FAILED.to_string();
     let open = |h: *mut c_void| if h.is_null() { Err(fail()) } else { Ok(Web(h)) };
     unsafe {
         let (host, path) = (wide(&to.name()), wide(&to.path));
@@ -538,17 +557,22 @@ pub fn request(to: &Target, _: &[IpAddr], max: usize) -> Result<Reply, String> {
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 20_000);
         let connection = open(WinHttpConnect(session.0, host.as_ptr(), to.port, 0))?;
         // İstekten önce tanımlanır ki ondan sonra silinsin.
-        let seen = Box::new(Guard { host: to.host.clone(), direct: AtomicBool::new(false), blocked: AtomicBool::new(false) });
+        let seen = Box::new(Guard { host: to.host.clone(), ..Default::default() });
         let request = open(WinHttpOpenRequest(connection.0, w!("GET"), path.as_ptr(), null(), null(), null(), if to.https { WINHTTP_FLAG_SECURE } else { 0 }))?;
         // Yönlendirmeyi `follow` izler; otomatik izleme kapatılamazsa istek yapılmaz.
         if WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&WINHTTP_OPTION_REDIRECT_POLICY_NEVER as *const u32).cast(), 4) == 0 { return Err(fail()); }
-        WinHttpSetStatusCallback(request.0, Some(guard), WINHTTP_CALLBACK_STATUS_RESOLVING_NAME | WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER, 0);
+        // Bağlantılar havuza bırakılmaz; yoksa aynı siteye giden sonraki istek boşuna yeniden denenirdi.
+        WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE, (&WINHTTP_DISABLE_KEEP_ALIVE as *const u32).cast(), 4);
+        // Denetim kurulamazsa istek yapılmaz.
+        let events = WINHTTP_CALLBACK_STATUS_RESOLVING_NAME | WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER | WINHTTP_CALLBACK_STATUS_SENDING_REQUEST;
+        if WinHttpSetStatusCallback(request.0, Some(guard), events, 0).is_some_and(|old| old as usize == usize::MAX) { return Err(fail()); }
         let accept = w!("Accept: image/*,text/html;q=0.9,*/*;q=0.5");
         let done = WinHttpSendRequest(request.0, accept, u32::MAX, null(), 0, 0, &*seen as *const Guard as usize) != 0 && WinHttpReceiveResponse(request.0, null_mut()) != 0;
-        if seen.blocked.load(Relaxed) {
+        let (blocked, stale) = (seen.blocked.load(Relaxed), seen.stale.load(Relaxed));
+        if blocked || stale {
             // İstek geri çağrıda kapandı; geç kalmış bir bildirim gelebileceği için `seen` bellekte bırakılır.
             std::mem::forget((request, seen));
-            return Err(LOCAL.into());
+            return if blocked { Err(LOCAL.into()) } else { Ok(None) };
         }
         if !done { return Err(fail()); }
         let (mut status, mut size) = (0u32, 4u32);
@@ -556,14 +580,14 @@ pub fn request(to: &Target, _: &[IpAddr], max: usize) -> Result<Reply, String> {
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let mut next = vec![0u16; 8192];
             let mut size = next.len() as u32 * 2;
-            if WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, null(), next.as_mut_ptr().cast(), &mut size, null_mut()) != 0 { return Ok(Reply::Moved(from_wide(&next))); }
+            if WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, null(), next.as_mut_ptr().cast(), &mut size, null_mut()) != 0 { return Ok(Some(Reply::Moved(from_wide(&next)))); }
         }
         if status != 200 { return Err(format!("Site bu bağlantıyı vermedi (hata {status}).")); }
         let (mut out, mut buf) = (vec![], vec![0u8; 65536]);
         loop {
             let mut n = 0;
             if WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 { return Err(fail()); }
-            if n == 0 { return Ok(Reply::Body(out)); }
+            if n == 0 { return Ok(Some(Reply::Body(out))); }
             out.extend(&buf[..n as usize]);
             if out.len() > max { return Err("Görsel 40 MB sınırını aşıyor.".into()); }
         }
@@ -587,17 +611,18 @@ pub fn gif_window(url: &str, auto: bool, dir: &std::path::Path) -> Result<Option
     // "localhost" burada, ilk denetimden geçtikten sonra yerel IP'ye çevrilen bir alan adının yerini tutar.
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
-    for host in ["localhost", "127.0.0.1", "[::1]"].repeat(5) {
+    let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let log = got.clone();
+    std::thread::spawn(move || for c in server.incoming() {
+        let (mut c, log) = (c.unwrap(), log.clone());
+        // Bağlantı kurulmaya başlamış olabilir, ama istek gitmeden kapanır.
+        std::thread::spawn(move || { let mut b = [0; 200]; if let Ok(n @ 1..) = std::io::Read::read(&mut c, &mut b) { log.lock().unwrap().push(String::from_utf8_lossy(&b[..n]).into_owned()); } });
+    });
+    // Kesilen bağlantı ancak arada bir havuza düşer; bu yüzden aynı adrese çok kez gidilir.
+    for host in ["localhost", "[::1]"].into_iter().chain(["127.0.0.1"; 300]) {
         let to = Target::parse(&format!("http://{host}:{port}/")).unwrap();
         assert_eq!(request(&to, &[], 100).err().as_deref(), Some(LOCAL), "{host}");
     }
-    // Bağlantı kurulmaya başlamış olabilir, ama istek gitmeden kapanır.
-    server.set_nonblocking(true).unwrap();
-    while let Ok((mut c, _)) = server.accept() {
-        c.set_nonblocking(false).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut got = vec![];
-        let _ = std::io::Read::read_to_end(&mut c, &mut got);
-        assert_eq!(String::from_utf8_lossy(&got), "");
-    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new(), "sunucuya istek ulaştı");
 }

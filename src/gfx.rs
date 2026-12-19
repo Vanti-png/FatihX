@@ -96,6 +96,12 @@ impl Gfx {
         if let Some(tree) = self.svg(svg.as_bytes()) { resvg::render(&tree, Transform::from_scale(px as f32 / 24., px as f32 / 24.), &mut pic.as_mut()); }
         self.keep(key, pic)
     }
+    /// Simgeyi, ortası `at` noktasına gelecek biçimde bire bir koyar.
+    pub fn stamp_icon(&mut self, pm: &mut PixmapMut, ts: Transform, name: &str, at: [f32; 2], size: f32, color: Rgb) {
+        let pic = self.icon(name, size * ts.sx, color);
+        let half = pic.width() as f32 / 2.;
+        pm.draw_pixmap((at[0] * ts.sx + ts.tx - half).round() as i32, (at[1] * ts.sy + ts.ty - half).round() as i32, pic.as_ref().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
     /// Emoji, verilen kareyi dolduracak biçimde.
     pub fn emoji(&mut self, emoji: &str, px: u32) -> Rc<Pixmap> {
         let px = px.clamp(1, 1024);

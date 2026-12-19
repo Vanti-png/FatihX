@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ekranı kaplayan çizim katmanı: sayfalar, araçlar, seçim, yazı, perde ve spot.
-use crate::{app::App, edit::*, geometry::*, gfx::*, media::{self, Media}, panels::tool_cursor, platform::*, render::*, state::*, ui::{rect, DARK, LIGHT}};
-use std::{collections::HashSet, rc::Rc, time::{Duration, Instant}};
+use crate::{app::App, edit::*, geometry::*, gfx::*, instruments::{self, arc_points, snap_angle, Gear, Guide, Instrument, Part, Track}, media::{self, Media}, panels::tool_cursor, platform::*, render::*, state::*, ui::{rect, DARK, LIGHT}};
+use std::{collections::HashSet, f32::consts::{PI, TAU}, rc::Rc, time::{Duration, Instant}};
 use tiny_skia::*;
 
 pub type List = Vec<Rc<Obj>>;
@@ -14,7 +14,13 @@ pub enum Grab { Move, Scale, Rotate }
 #[derive(Clone, Copy)]
 pub struct ShapeLook { kind: &'static str, color: Rgb, size: f32, fill: bool, dash: bool }
 pub enum Drag {
-    Stroke { pen: Pen, color: Rgb, size: f32, pts: Vec<[f32; 3]> },
+    /// `guide`: çizginin izlediği cetvel, gönye veya iletki kenarı. `raw`: işaretçinin kendi yeri.
+    /// `parts`: aletin öbür yanına geçilirken biten önceki parçalar.
+    Stroke { pen: Pen, color: Rgb, size: f32, pts: Vec<[f32; 3]>, parts: Vec<Vec<[f32; 3]>>, guide: Option<Guide>, raw: P },
+    /// Aletin tutulan parçası. `last` işaretçinin son yeri, `start` basıldığı yer, `was` aletin o andaki hâli.
+    Gear { part: Part, start: P, last: P, was: Instrument },
+    /// Pergelin çizdiği yay: `now` başlangıca göre şimdiki açı, `lo` ve `hi` çizilmiş aralık.
+    Arc { c: P, r: f32, from: f32, now: f32, lo: f32, hi: f32, color: Rgb, size: f32, last: P },
     Laser(u64),
     Erase { objects: bool, size: f32, pts: Vec<P>, before: List },
     Shape { a: P, b: P, look: ShapeLook },
@@ -41,6 +47,8 @@ pub struct Board {
     pub curtain_h: f32,
     wheel: Option<(Instant, List)>,
     pub snip: Option<Snip>,
+    /// Açık cetvel, gönye, iletki ve pergel; sonuncusu en üsttedir.
+    pub gears: Vec<Instrument>,
     toast: Option<(String, Instant)>,
     /// Görseller dışındaki nesnelerin ekran boyutundaki hazır resmi.
     ink: Pixmap,
@@ -59,7 +67,7 @@ impl Board {
     pub fn new() -> Board {
         Board {
             pages: vec![Page::new("none")], index: 0, selected: None, note: None, active: vec![], lasers: vec![], mouse: [-999.; 2], spot_r: 170., curtain_h: 0.,
-            wheel: None, snip: None, toast: None, ink: Pixmap::new(1, 1).unwrap(), dirty: vec![], next_id: 1, placed: 0, last_click: None, k: 1., w: 1., h: 1., ui: 1.,
+            wheel: None, snip: None, gears: vec![], toast: None, ink: Pixmap::new(1, 1).unwrap(), dirty: vec![], next_id: 1, placed: 0, last_click: None, k: 1., w: 1., h: 1., ui: 1.,
         }
     }
     pub fn page(&self) -> &Page { &self.pages[self.index] }
@@ -195,11 +203,14 @@ impl App {
     /// En üste eklenen çizim, altındakiler yeniden çizilmeden hazır resme işlenir.
     fn add(&mut self, o: Obj) {
         let before = self.board.page().objects.clone();
+        self.place(o);
+        self.remember(before);
+    }
+    fn place(&mut self, o: Obj) {
         let b = &mut self.board;
         if !o.is_media() { draw_object(&mut self.g, &mut b.ink.as_mut(), view(b.k, 0, 0), &o); }
         b.mark(o.world_box());
         b.page_mut().objects.push(Rc::new(o));
-        self.remember(before);
     }
     pub fn travel(&mut self, back: bool) {
         self.finish_note();
@@ -409,6 +420,108 @@ impl App {
         self.mark_note();
     }
 
+    // ---- Cetvel, gönye, iletki, pergel ----
+
+    fn mark_gear(&mut self, gear: Gear) {
+        if let Some(it) = self.board.gears.iter().find(|x| x.gear == gear) { let b = it.area(self.board.ui); self.board.mark(b); }
+    }
+    /// Pergelin ucu seçili rengi ve kalınlığı gösterir.
+    pub fn mark_compass(&mut self) { self.mark_gear(Gear::Compass); }
+    pub fn toggle_gear(&mut self, gear: Gear) {
+        self.mark_gear(gear);
+        let b = &mut self.board;
+        if let Some(i) = b.gears.iter().position(|x| x.gear == gear) { b.gears.remove(i); return; }
+        // Birlikte açılanlar tam üst üste binmesin.
+        let shift = b.gears.len() as f32 * 36.;
+        let mut it = Instrument::new(gear, [b.w / 2. - shift, b.h / 2. + shift], b.ui, b.w, b.h);
+        it.keep_inside(b.ui, b.w, b.h);
+        b.gears.push(it);
+        self.mark_gear(gear);
+        // Fare modunda tıklamalar alttaki programa gider; alet tutulamazdı.
+        if self.st.tool == Tool::Mouse { self.set_tool(self.st.last_tool); }
+    }
+    pub fn close_gears(&mut self) { while let Some(it) = self.board.gears.last() { let gear = it.gear; self.toggle_gear(gear); } }
+    /// Ekran veya arayüz boyutu değişince aletler yeni sınırlara uydurulur.
+    pub fn fit_gears(&mut self) {
+        let Board { gears, ui, w, h, .. } = &mut self.board;
+        for it in gears { it.resize(it.size, *ui, *w, *h); it.keep_inside(*ui, *w, *h); }
+        self.board.mark_all();
+    }
+    fn change_gear(&mut self, gear: Gear, f: impl FnOnce(&mut Instrument, f32, f32, f32)) {
+        self.mark_gear(gear);
+        let Board { gears, ui, w, h, .. } = &mut self.board;
+        if let Some(it) = gears.iter_mut().find(|x| x.gear == gear) { f(it, *ui, *w, *h); }
+        self.mark_gear(gear);
+    }
+    /// Basılan yerdeki aleti tutar; kalem kenarın yanındaysa izlenecek yolu döner.
+    fn touch_gear(&mut self, pointer: u32, p: P) -> Result<Option<Guide>, ()> {
+        let (ui, pen) = (self.board.ui, self.st.tool == Tool::Pen && self.st.pen != Pen::Laser);
+        let size = self.pen_width();
+        for i in (0..self.board.gears.len()).rev() {
+            let it = self.board.gears[i];
+            let part = match it.handle_at(p, ui) {
+                Some(part) => part,
+                None => {
+                    if let Some(g) = it.guide(p, size, ui).filter(|g| pen && Track { gears: &self.board.gears, pen: size, ui }.fits(g.project(p))) { return Ok(Some(g)); }
+                    let Some(part) = it.body_at(p, ui) else { continue };
+                    part
+                }
+            };
+            self.board.gears.remove(i);
+            self.board.gears.push(it);
+            self.mark_gear(it.gear);
+            let drag = if part == Part::Draw { Drag::Arc { c: it.at, r: it.size, from: it.r, now: 0., lo: 0., hi: 0., color: self.st.color, size: self.st.pen_size, last: p } }
+                else { Drag::Gear { part, start: p, last: p, was: it } };
+            self.board.active.push((pointer, drag));
+            return Err(());
+        }
+        Ok(None)
+    }
+    /// Aleti tutan diğer parmaklar da yeni yerden devam eder.
+    fn sync_gear(&mut self, free: &Instrument) {
+        for (_, d) in &mut self.board.active {
+            if let Drag::Gear { part, was, .. } = d { if was.gear == free.gear { was.at = free.at; if *part == Part::Move { was.r = free.r; } } }
+        }
+    }
+    /// `was` taşırken aletin mıknatıssız yerini tutar: kenara yapışan alet kenar boyunca kayar, çekilince ayrılır.
+    fn drag_gear(&mut self, part: Part, start: P, last: P, p: P, was: &mut Instrument, lock: bool) {
+        let turn = |c: P, a: P, b: P| if dist(a, c) < 4. || dist(b, c) < 4. { 0. } else { (b[1] - c[1]).atan2(b[0] - c[0]) - (a[1] - c[1]).atan2(a[0] - c[0]) };
+        let others = self.board.gears.clone();
+        match part {
+            Part::Move => {
+                // Aynı aleti ikinci parmak da tutuyorsa alet o parmağın çevresinde döner.
+                let pin = self.board.active.iter().find_map(|(_, d)| match d { Drag::Gear { part: Part::Move, last, was: w, .. } if w.gear == was.gear => Some(*last), _ => None });
+                match pin {
+                    Some(c) => was.turn(c, turn(c, last, p)),
+                    None => { was.at[0] += p[0] - last[0]; was.at[1] += p[1] - last[1]; }
+                }
+                was.keep_inside(self.board.ui, self.board.w, self.board.h);
+                self.sync_gear(was);
+                self.change_gear(was.gear, |it, ui, _, _| {
+                    (it.at, it.r) = (was.at, was.r);
+                    if let Some(j) = it.joined(&others, 0.12, ui) { *it = j; }
+                });
+            }
+            Part::Rotate => {
+                let free = Instrument { r: snap_angle(was.r + turn(was.at, start, p), lock), ..*was };
+                self.sync_gear(&free);
+                self.change_gear(was.gear, |it, ui, _, _| {
+                    (it.at, it.r) = (free.at, free.r);
+                    if let Some(j) = it.joined(&others, 0.03, ui).filter(|_| !lock) { *it = j; }
+                });
+            }
+            Part::Size if was.gear == Gear::Compass => self.change_gear(was.gear, |it, ui, w, h| {
+                // Kalem ucu işaretçiyle aynı miktarda kayar: hem açıklık hem yön değişir.
+                let tip = was.to_world([was.size, 0.]);
+                let d = [tip[0] + p[0] - start[0] - it.at[0], tip[1] + p[1] - start[1] - it.at[1]];
+                it.resize(d[0].hypot(d[1]), ui, w, h);
+                if d[0].hypot(d[1]) > 4. { it.r = d[1].atan2(d[0]); }
+            }),
+            Part::Size => self.change_gear(was.gear, |it, ui, w, h| it.resize(was.stretched(start, p), ui, w, h)),
+            Part::Close | Part::Draw => {}
+        }
+    }
+
     // ---- Silgi ----
 
     fn erase_objects(&mut self, p: P, size: f32) {
@@ -461,6 +574,7 @@ impl App {
         };
         [p[0], p[1], last.map_or(target, |l| l[2] + (target - l[2]) * 0.3)]
     }
+    fn pen_width(&self) -> f32 { match self.st.pen { Pen::Marker => self.st.marker_size, Pen::Brush => self.st.pen_size * 1.8, _ => self.st.pen_size } }
     pub fn board_pointer(&mut self, e: Pointer) {
         let k = self.board.k;
         let p = [e.at[0] / k, e.at[1] / k];
@@ -477,6 +591,7 @@ impl App {
         self.end_wheel();
         self.panel.focus = false;
         if self.st.tool != Tool::Mouse { self.host.focus(Win::Overlay); }
+        let guide = if button == Button::Left && self.st.tool != Tool::Mouse { match self.touch_gear(e.id, p) { Ok(g) => g, Err(()) => return } } else { None };
         if self.st.tool == Tool::Text && button == Button::Left {
             if let Some(at) = self.caret_at(p) {
                 self.edit_note(|x| { x.caret = at; if !e.shift { x.anchor = at; } Outcome::None });
@@ -499,10 +614,10 @@ impl App {
                 Drag::Laser(id)
             }
             Tool::Pen => {
-                let size = match self.st.pen { Pen::Marker => self.st.marker_size, Pen::Brush => self.st.pen_size * 1.8, _ => self.st.pen_size };
+                let (size, raw, p) = (self.pen_width(), p, guide.map_or(p, |g| g.project(p)));
                 let pts = vec![self.brush_point(e, p, None)];
                 self.board.mark(bounds([p].into_iter(), size + 2.));
-                Drag::Stroke { pen: self.st.pen, color: self.st.color, size, pts }
+                Drag::Stroke { pen: self.st.pen, color: self.st.color, size, pts, parts: vec![], guide, raw }
             }
             Tool::Eraser => {
                 let (objects, size, before) = (self.st.erase_objects, self.st.eraser_size, self.board.page().objects.clone());
@@ -545,14 +660,50 @@ impl App {
         // Sürükleme geçici olarak listeden çıkarılır ki işlenirken uygulamanın kalanı kullanılabilsin.
         let (id, mut drag) = self.board.active.swap_remove(i);
         match &mut drag {
-            Drag::Stroke { size, pts, .. } => {
+            Drag::Stroke { size, pts, parts, guide, raw, .. } => if dist(p, *raw) >= 1.5 {
                 let last = *pts.last().unwrap();
-                if dist(p, [last[0], last[1]]) >= 1.5 {
-                    pts.push(self.brush_point(e, p, Some(last)));
-                    let tail = &pts[pts.len().saturating_sub(4)..];
-                    self.board.mark(bounds(tail.iter().map(|q| [q[0], q[1]]), *size * 0.6 + 2.));
+                let z = self.brush_point(e, p, Some([raw[0], raw[1], last[2]]))[2];
+                let (m, mut from) = (*size * 0.6 + 2., pts.len().saturating_sub(3));
+                let gears = self.board.gears.clone();
+                if gears.is_empty() { *guide = None; pts.push([p[0], p[1], z]); } else {
+                    let (track, mut at) = (Track { gears: &gears, pen: *size, ui: self.board.ui }, [last[0], last[1]]);
+                    let n = (dist(p, *raw) / 3.).ceil().min(1000.);
+                    // Bu harekette eklenen son nokta düz gidişte yenisiyle değiştirilir; gereksiz nokta birikmez.
+                    let mut fresh = false;
+                    for i in 1..=n as i32 {
+                        let k = i as f32 / n;
+                        let s = track.step(*guide, at, [raw[0] + (p[0] - raw[0]) * k, raw[1] + (p[1] - raw[1]) * k]);
+                        let same = s.guide == *guide;
+                        if s.jump {
+                            track.sharpen(pts, from);
+                            self.board.mark(bounds(pts[from..].iter().map(|q| [q[0], q[1]]), m));
+                            parts.push(std::mem::replace(pts, vec![[s.at[0], s.at[1], z]]));
+                            (from, fresh) = (0, false);
+                        } else if dist(s.at, at) > 0.01 {
+                            let around = track.detour(at, s.at);
+                            if fresh && same && around.is_empty() && !matches!(s.guide, Some(Guide::Arc { .. })) { pts.pop(); }
+                            pts.extend(around.into_iter().chain([s.at]).map(|q| [q[0], q[1], z]));
+                            fresh = true;
+                        }
+                        (*guide, at) = (s.guide, s.at);
+                    }
+                    track.sharpen(pts, from);
                 }
-            }
+                *raw = p;
+                self.board.mark(bounds(pts[from..].iter().map(|q| [q[0], q[1]]), m));
+            },
+            Drag::Gear { part, start, last, was } => { self.drag_gear(*part, *start, *last, p, was, e.shift); *last = p; }
+            Drag::Arc { c, r, from, now, lo, hi, size, last, .. } => if dist(p, *c) > 4. {
+                let turn = (p[1] - c[1]).atan2(p[0] - c[0]) - (last[1] - c[1]).atan2(last[0] - c[0]);
+                let next = *now + (turn + PI).rem_euclid(TAU) - PI;
+                self.board.mark(bounds(arc_points(*c, *r, *from + *now, *from + next).into_iter(), *size + 2.));
+                (*now, *last) = (next, p);
+                // Tam turdan sonrası aynı çemberin üstünden geçer.
+                *hi = hi.max(next).min(*lo + TAU);
+                *lo = lo.min(next).max(*hi - TAU);
+                let angle = *from + next;
+                self.change_gear(Gear::Compass, |it, _, _, _| it.r = angle);
+            },
             Drag::Laser(id) => if let Some(l) = self.board.lasers.iter_mut().find(|l| l.id == *id) { l.pts.push((p, Instant::now())); },
             Drag::Erase { objects, size, pts, .. } => {
                 let last = *pts.last().unwrap();
@@ -589,7 +740,23 @@ impl App {
     fn board_up(&mut self, pointer: u32, p: P) {
         let Some(i) = self.board.active.iter().position(|a| a.0 == pointer) else { return };
         match self.board.active.swap_remove(i).1 {
-            Drag::Stroke { pen, color, size, pts } => { let id = self.board.id(); self.add(Obj::new(id, color, size, Kind::Stroke { pen, pts })); }
+            Drag::Stroke { pen, color, size, pts, mut parts, .. } => {
+                parts.push(pts);
+                // Alete takılıp kalmış tek noktalık kırıntılar çizilmez.
+                if parts.len() > 1 { parts.retain(|p| p.len() > 1); }
+                let before = self.board.page().objects.clone();
+                for pts in parts { let id = self.board.id(); self.place(Obj::new(id, color, size, Kind::Stroke { pen, pts })); }
+                self.remember(before);
+            }
+            Drag::Gear { part: Part::Close, was, .. } => {
+                if self.board.gears.iter().any(|it| it.gear == was.gear && it.handle_at(p, self.board.ui) == Some(Part::Close)) { self.toggle_gear(was.gear); }
+            }
+            Drag::Gear { .. } => {}
+            Drag::Arc { c, r, from, lo, hi, color, size, .. } => if (hi - lo) * r > 3. {
+                let id = self.board.id();
+                let pts = arc_points(c, r, from + lo, from + hi).into_iter().map(|q| [q[0], q[1], 1.]).collect();
+                self.add(Obj::new(id, color, size, Kind::Stroke { pen: Pen::Pen, pts }));
+            },
             Drag::Laser(id) => if let Some(l) = self.board.lasers.iter_mut().find(|l| l.id == id) { l.held = false; },
             Drag::Erase { objects: true, before, .. } => if before.len() != self.board.page().objects.len() { self.remember(before); },
             Drag::Erase { size, pts, before, .. } => self.commit_erase(size, &pts, &before),
@@ -733,7 +900,11 @@ impl App {
             pm.draw_pixmap(-r[0], -r[1], b.ink.as_ref(), &plain, Transform::identity(), None);
             for (_, d) in &b.active {
                 match d {
-                    Drag::Stroke { pen, color, size, pts } => draw_stroke(pm, ts, *pen, *color, *size, pts),
+                    Drag::Stroke { pen, color, size, pts, parts, .. } => for p in parts.iter().chain([pts]) { draw_stroke(pm, ts, *pen, *color, *size, p); },
+                    Drag::Arc { c, r, from, lo, hi, color, size, .. } => {
+                        let pts: Vec<_> = arc_points(*c, *r, from + lo, from + hi).into_iter().map(|q| [q[0], q[1], 1.]).collect();
+                        draw_stroke(pm, ts, Pen::Pen, *color, *size, &pts);
+                    }
                     Drag::Shape { a, b, look } => draw_shape(pm, ts, look.color, look.size, (look.kind, *a, *b, look.fill, look.dash)),
                     _ => {}
                 }
@@ -742,6 +913,10 @@ impl App {
             if let Some(note) = &b.note { draw_note(g, pm, ts, st, note); }
         }
         if st.tool == Tool::Select { if let Some(o) = b.selected_obj() { draw_selection(g, pm, ts, st, &o, b.ui, b.w, b.h); } }
+        if !away {
+            let seen = [r[0] as f32 / b.k, r[1] as f32 / b.k, r[2] as f32 / b.k, r[3] as f32 / b.k];
+            for it in b.gears.iter().filter(|it| overlaps(it.area(b.ui), seen)) { instruments::draw(g, pm, ts, it, b.ui, st.color, st.pen_size); }
+        }
         if st.curtain {
             fill(pm, ts, [0., 0., b.w, b.curtain_h], 0., [0x16, 0x20, 0x1f], 1.);
             fill(pm, ts, [0., b.curtain_h, b.w, b.curtain_h + 6.], 0., DARK.accent, 1.);
@@ -843,10 +1018,8 @@ fn draw_selection(g: &mut Gfx, pm: &mut PixmapMut, ts: Transform, st: &State, o:
     fill(pm, ts, b, 14. * s, th.surface, 1.);
     frame(pm, ts, b, 14. * s, 1., th.line, 1.);
     for (i, (icon, _)) in ACTIONS.iter().enumerate() {
-        let pic = g.icon(icon, 20. * s * ts.sx, if i == 3 { th.danger } else { th.text });
-        let (cx, cy) = (b[0] + (b[2] - b[0]) * (i as f32 + 0.5) / 4., (b[1] + b[3]) / 2.);
-        let half = pic.width() as f32 / 2.;
-        pm.draw_pixmap((cx * ts.sx + ts.tx - half).round() as i32, (cy * ts.sy + ts.ty - half).round() as i32, pic.as_ref().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let at = [b[0] + (b[2] - b[0]) * (i as f32 + 0.5) / 4., (b[1] + b[3]) / 2.];
+        g.stamp_icon(pm, ts, icon, at, 20. * s, if i == 3 { th.danger } else { th.text });
     }
 }
 fn draw_snip(g: &mut Gfx, pm: &mut PixmapMut, ts: Transform, r: [i32; 4], s: &Snip, w: f32, h: f32) {

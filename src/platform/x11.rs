@@ -453,6 +453,7 @@ fn start() -> Res<()> {
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
+    crate::update::clean(&dir);
     let mut cleanup = Cleanup { socket, helper: None };
 
     let (c, number) = RustConnection::connect(None)?;
@@ -513,7 +514,9 @@ fn start() -> Res<()> {
     }
 
     app.save_settings();
+    let after = app.after.take();
     drop(cleanup);
+    if let Some(l) = after { l.start(); }
     Ok(())
 }
 

@@ -606,6 +606,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "sha1_smol",
+ "sha2",
  "tao",
  "tiny-skia",
  "windows-sys 0.101.0",

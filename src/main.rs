@@ -7,6 +7,7 @@ mod geometry;
 mod gfx;
 #[cfg(all(windows, feature = "gif"))]
 mod gif;
+mod instruments;
 mod media;
 mod panels;
 mod pdf;
@@ -18,6 +19,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod update;
 
 fn main() {
     #[cfg(all(windows, feature = "gif"))]

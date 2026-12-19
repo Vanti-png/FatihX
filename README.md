@@ -30,13 +30,15 @@ Ekran kartı hızlandırması ve tarayıcı motoru gerektirmez; çizimi işlemci
 - **Sticker ve GIF:** 18 özgün hareketli sticker, 161 emoji, kendi GIF / PNG / JPG / WebP / SVG dosyaların. Dosyadan, panodan, bağlantıdan veya (Windows'ta) sürükleyip bırakarak eklenir; taşınır, büyütülür, döndürülür.
 - **GIF arama:** konular ve arama kutusu panelin içindedir; Klipy, Giphy veya Tenor'dan gelen GIF'e tıklayınca ekrana eklenir. Sitenin kendi sayfası da açılabilir (Windows'ta Edge WebView2, Linux'ta `libwebkit2gtk-4.1-0` ile).
 - **Şekiller:** 18 şekil; oklar, çokgenler, prizma, silindir, koni, koordinat düzlemi, sayı doğrusu.
+- **Geometri aletleri:** cetvel, 45° ve 30-60° gönye, iletki, pergel. Taşınır, döndürülür (iki parmakla da), boyutlandırılır; düz kenarları birbirine değince yapışır; kalem kenarlarını izler, pergel yay ve çember çizer. Ölçeklerde 1 birim, kareli sayfada 1 karedir.
 - **Silgi:** sürterek silme veya nesneyi tümüyle silme. 100 adıma kadar geri alma.
 - **Tahta:** beyaz, krem, siyah, yeşil, kareli, çizgili, noktalı ve nota zeminleri; çoklu sayfa.
 - **Sunum araçları:** spot ışığı, perde, geri sayım sayacı.
 - **Kaydetme:** ekran görüntüsü, ekrandan kesme, çok sayfalı PDF, yeniden açılabilen `.fatihx` dosyası.
+- **Güncelleme:** Ayarlar panelinde sürüm numarası durur. Yeni sürüm çıkınca yanında yazar; basınca iner, kurulur ve program yeniden açılır.
 - Çoklu dokunma, açık ve koyu tema, çözünürlüğe göre seçilen ve %50 ile %300 arasında değiştirilebilen arayüz boyutu.
 
-Çizimlerin ve görsellerin bilgisayarında kalır. Uygulama yalnızca GIF sekmesini açtığında, GIF aradığında veya bağlantıdan görsel eklediğinde internete bağlanır. GIF'lerin hakları sahiplerine aittir.
+Çizimlerin ve görsellerin bilgisayarında kalır. Uygulama yalnızca Ayarlar panelini açtığında (yeni sürüm için GitHub’a bakar), GIF sekmesini açtığında, GIF aradığında veya bağlantıdan görsel eklediğinde internete bağlanır. GIF'lerin hakları sahiplerine aittir.
 
 ## Kısayollar
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Araç çubuğu, ayar panelleri, sayaç ve küçük yardımcı pencerelerin görünümü.
-use crate::{app::{App, Cmd, Info}, edit::Edit, geometry::*, gfx::*, media::{Media, STICKERS}, platform::Cursor, render::*, search::*, sites::Site, state::*, ui::*};
+use crate::{app::{App, Cmd, Info}, edit::Edit, geometry::*, gfx::*, instruments::Gear, media::{Media, STICKERS}, platform::Cursor, render::*, search::*, sites::Site, state::*, ui::*, update::{Update, VERSION}};
 use std::time::{Duration, Instant};
 use tiny_skia::*;
 
@@ -329,14 +329,14 @@ fn sticker_list(ui: &mut Ui, st: &State, p: &mut PanelView, media: &mut Media, a
 }
 
 /// Paneli çizer ve gereken yüksekliği döner.
-pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, s: &Search, media: &mut Media, height: f32) -> f32 {
+pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, s: &Search, media: &mut Media, update: &Update, height: f32) -> f32 {
     p.wanted.clear();
     p.playing.clear();
     let th = ui.th;
     ui.surface(rect(0., 0., PANEL_W, height), 20.);
     let title = match st.panel {
         Panel::Pen => "Kalem", Panel::Color => "Renk", Panel::Eraser => "Silgi", Panel::Shape => "Şekiller", Panel::Text => "Yazı", Panel::Sticker => "",
-        Panel::Board => "Tahta", Panel::Tools => "Araçlar", Panel::Settings => "Ayarlar", Panel::AskQuit => "FatihX kapatılsın mı?", Panel::AskOpen => "Dosya açılsın mı?", Panel::Closed => "",
+        Panel::Board => "Tahta", Panel::Tools => "Araçlar", Panel::Settings => "Ayarlar", Panel::AskQuit => "FatihX kapatılsın mı?", Panel::AskOpen => "Dosya açılsın mı?", Panel::AskUpdate => "Yeniden başlatılsın mı?", Panel::Closed => "",
     };
     ui.text(title, X, 27., 16., SEMI, th.text);
     if ui.button(rect(PANEL_W - 44., 10., 34., 34.), "close", "", Look { radius: 10., ..ROUND }, false) { ui.act(|a| a.open_panel(Panel::Closed, 0.)); }
@@ -464,6 +464,14 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, s: &Search
                 if ui.button(r, icon, label, Look::default(), true) { ui.act(move |a| a.run(cmd)); }
             }
             y += 126. + GAP;
+            heading(ui, &mut y, "Ölçme ve geometri");
+            for (r, (i, (gear, icon, label))) in cells(5, 3, y, Some(60.)).zip(Gear::ALL.into_iter().enumerate()) {
+                if ui.button(r, icon, label, on(info.gears[i]), true) { ui.act(move |a| a.toggle_gear(gear)); }
+            }
+            let last = cells(6, 3, y, Some(60.)).last().unwrap();
+            if ui.button(last, "close", "Kaldır", Look { off: !info.gears.contains(&true), ..Default::default() }, true) { ui.act(|a| a.close_gears()); }
+            y += 126. + 8.;
+            y += ui.note("Kalemi kenara yaklaştır, çizgi kenarı izler. Pergelin kalemini çevirince yay çizer. 1 birim, kareli sayfada 1 karedir.", X, y, W) + GAP;
             heading(ui, &mut y, "Sunum");
             toggle(ui, &mut y, "spot", "Spot ışığı", st.spot, |a| a.set_spot(!a.st.spot));
             toggle(ui, &mut y, "curtain", "Perde", st.curtain, |a| a.set_curtain(!a.st.curtain));
@@ -496,6 +504,20 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, s: &Search
             if ui.button(full(y), "hide", "Çubuğu gizle", Look::default(), false) { ui.act(|a| a.run(Cmd::HideBar)); }
             y += 48.;
             if ui.button(full(y), "power", "FatihX’i kapat", Look { danger: true, ..Default::default() }, false) { ui.act(|a| a.run(Cmd::Quit)); }
+            y += 42. + GAP;
+            let (state, news) = match update {
+                Update::Unknown => ("Denetle".into(), false), Update::Checking => ("Denetleniyor…".into(), false), Update::Current => ("Güncel".into(), false),
+                Update::Ready(r) => (format!("{} güncellemesi var", r.version), true), Update::Loading(r) => (format!("{} indiriliyor…", r.version), false),
+                Update::Done(_) => ("Yeniden başlat".into(), true), Update::Failed(_) => ("Denetlenemedi".into(), false),
+            };
+            let (c, clicked) = ui.plate(full(y), Look { on: news, ..Default::default() }, "");
+            ui.text(&format!("Sürüm {VERSION}"), X + 14., y + 21., 13., SEMI, c);
+            let w = ui.g.measure(&state, 12., SEMI);
+            if news {
+                ui.fill(rect(X + W - w - 30., y + 8., w + 20., 26.), 13., th.accent);
+                ui.text(&state, X + W - w - 20., y + 21., 12., SEMI, th.on_accent);
+            } else { ui.text(&state, X + W - w - 14., y + 21., 12., SEMI, th.muted); }
+            if clicked { ui.act(|a| a.version_clicked()); }
             y += 42. + GAP - 4.;
             ui.text("Özgür yazılım, GPLv3. Garantisizdir.", X, y + 9., 12., REGULAR, th.muted);
             let w = ui.g.measure("Kaynak kodu", 12., SEMI);
@@ -505,12 +527,16 @@ pub fn panel(ui: &mut Ui, st: &State, info: &Info, p: &mut PanelView, s: &Search
             if clicked { ui.act(|_| crate::platform::open_url("https://github.com/Vanti-png/FatihX")); }
             y += 18. + GAP;
         }
-        Panel::AskQuit | Panel::AskOpen => {
-            let quit = st.panel == Panel::AskQuit;
-            y += ui.note(if quit { "Çizimler kaydedilmedi. Araçlar panelinden çalışmayı dosyaya kaydedebilirsin." } else { "Şu anki çizimlerin yerine seçtiğin dosya açılacak." }, X, y, W) + GAP;
+        Panel::AskQuit | Panel::AskOpen | Panel::AskUpdate => {
+            let ask = st.panel;
+            y += ui.note(match ask {
+                Panel::AskQuit => "Çizimler kaydedilmedi. Araçlar panelinden çalışmayı dosyaya kaydedebilirsin.",
+                Panel::AskUpdate => "Yeni sürüm hazır. Yeniden başlatınca ekrandaki çizimler silinir; önce Araçlar panelinden kaydedebilirsin.",
+                _ => "Şu anki çizimlerin yerine seçtiğin dosya açılacak.",
+            }, X, y, W) + GAP;
             if ui.button(rect(X, y, 145., 42.), "", "Vazgeç", Look::default(), false) { ui.act(|a| a.open_panel(Panel::Closed, 0.)); }
-            if ui.button(rect(X + 151., y, 145., 42.), "", if quit { "Kapat" } else { "Aç" }, Look { danger: true, ..Default::default() }, false) {
-                ui.act(move |a| if quit { a.quit = true } else { a.ask_open_file() });
+            if ui.button(rect(X + 151., y, 145., 42.), "", match ask { Panel::AskQuit => "Kapat", Panel::AskUpdate => "Yeniden başlat", _ => "Aç" }, Look { danger: true, ..Default::default() }, false) {
+                ui.act(move |a| match ask { Panel::AskQuit => a.quit = true, Panel::AskUpdate => a.restart(), _ => a.ask_open_file() });
             }
             y += 42. + GAP;
         }

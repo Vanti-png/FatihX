@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Uygulamanın gövdesi: pencereler, olay yönlendirme, dosya ve pano işlemleri.
-use crate::{board::*, edit::*, geometry::*, gfx::*, media::{self, sniff, Media, MAX_IMAGE}, panels::*, pdf, platform::*, search::{Search, Want}, sites, state::*, ui::*};
+use crate::{board::*, edit::*, geometry::*, gfx::*, instruments::Gear, media::{self, sniff, Media, MAX_IMAGE}, panels::*, pdf, platform::*, search::{Search, Want}, sites, state::*, ui::*, update::{self, Launch, Release, Update}};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, rc::Rc, sync::mpsc::{channel, Receiver, Sender}, time::{Duration, Instant}};
@@ -11,7 +11,7 @@ pub enum Cmd { Undo, Redo, Clear, Collapse, ImportFiles, Paste, Screenshot, Snip
 
 /// Panellerin sayfalar hakkında bilmesi gerekenler.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub struct Info { pub bg: &'static str, pub page: usize, pub pages: usize, pub can_undo: bool, pub can_redo: bool, pub can_clear: bool, pub has_content: bool }
+pub struct Info { pub bg: &'static str, pub page: usize, pub pages: usize, pub can_undo: bool, pub can_redo: bool, pub can_clear: bool, pub has_content: bool, pub gears: [bool; 5] }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Ask { Import, Pdf, Save, Open }
@@ -21,6 +21,7 @@ pub enum Msg {
     /// GIF sayfasından doğrudan alınan dosya; olmadıysa sayfa penceresi denenir.
     Page(String, Result<Vec<u8>, String>),
     Found(String, Result<Vec<sites::Found>, String>), Picture(Want, Result<Vec<u8>, String>),
+    Version(Result<Option<Release>, String>), Updated(Result<Launch, String>),
 }
 
 /// Araç çubuğu, panel gibi küçük bir pencerenin durumu.
@@ -68,7 +69,7 @@ fn create_new(file: &Path, mut name: impl FnMut() -> String) -> std::io::Result<
     }
 }
 /// Dosyayı önce yanına yazıp sonra yerine geçirir: elektrik kesilse de eskisi ya da yenisi sağlam kalır.
-fn write_safely(file: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_safely(file: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::{hash::{BuildHasher, RandomState}, io::Write};
     // Ad önceden bilinemez; ortak klasörde başkası aynı adla tuzak kuramaz.
     let (mut f, new) = create_new(file, || format!(".fatihx-{:016x}.yeni", RandomState::new().hash_one(std::process::id())))?;
@@ -90,6 +91,13 @@ pub struct App {
     pub timer: Timer,
     pub search: Search,
     pub quit: bool,
+    pub update: Update,
+    /// Son başarılı sürüm denetimi.
+    checked: Option<Instant>,
+    /// Sürüme, denetim sürerken basıldı: yenisi bulununca hemen indirilir.
+    eager: bool,
+    /// Program kapanınca başlatılacak yeni sürüm.
+    pub after: Option<Launch>,
     pub host: Box<dyn Host>,
     pub g: Gfx,
     pub media: Media,
@@ -144,7 +152,7 @@ impl App {
         let screen = Self::screen_for(&*host, st.bar_pos);
         let (tx, rx) = channel();
         let mut app = App {
-            st, panel: PanelView::default(), timer: Timer::default(), search: Search::default(), quit: false, host, g: Gfx::new(), media: Media::new(media_dir), board: Board::new(), dir, screen,
+            st, panel: PanelView::default(), timer: Timer::default(), search: Search::default(), quit: false, update: Update::default(), checked: None, eager: false, after: None, host, g: Gfx::new(), media: Media::new(media_dir), board: Board::new(), dir, screen,
             small: SMALL.iter().map(|w| (*w as u8, Small::default())).collect(), info: Info::default(), busy: false, auto_gif: false, downloads: 0, wide: false, parked: false, touch: false, refocus: false, save_at: None, tip: None, blink: false, list_at: Instant::now(),
             clipboard: None, tx, rx, waker,
         };
@@ -169,6 +177,7 @@ impl App {
         Info {
             bg: p.bg, page: self.board.index, pages: self.board.pages.len(), can_undo: !p.undo.is_empty(), can_redo: !p.redo.is_empty(),
             can_clear: !p.objects.is_empty(), has_content: self.board.pages.iter().any(|p| !p.objects.is_empty()),
+            gears: Gear::ALL.map(|g| self.board.gears.iter().any(|it| it.gear == g.0)),
         }
     }
     #[cfg(test)]
@@ -179,6 +188,7 @@ impl App {
     pub fn settings_changed(&mut self) {
         self.save_at.get_or_insert(Instant::now() + Duration::from_millis(400));
         self.repaint_all();
+        self.mark_compass();
         if self.board.note.is_some() { self.restyle(|_| {}); }
     }
     pub fn save_settings(&mut self) {
@@ -226,6 +236,7 @@ impl App {
         if p != was { self.panel.scroll = 0.; self.panel.size = None; self.blur(); }
         self.st.panel = p;
         self.st.panel_y = y;
+        if p == Panel::Settings && was != p { self.check_update(false); }
         self.tip = None;
         self.hide(Win::Tip);
         self.repaint_all();
@@ -262,7 +273,7 @@ impl App {
         self.st.scale = scale.clamp(0.5, 3.);
         self.mark_selection();
         self.board.ui = self.ui_scale() / self.screen.scale;
-        self.board.mark_all();
+        self.fit_gears();
         self.settings_changed();
         self.layout_bar();
         if self.win(Win::Timer).shown { let a = self.win(Win::Timer).area; self.place_timer([a[0], a[1]]); }
@@ -321,14 +332,14 @@ impl App {
     /// Pencereyi bir kez çalıştırır: görüntüsü, yapılacaklar ve istenen yükseklik.
     fn view(&mut self, w: Win, inp: Input) -> (Pixmap, Vec<Act>, Vec<(Box4, &'static str)>, f32) {
         let (info, tip_text) = (self.info(), self.tip.map_or("", |t| t.1));
-        let App { st, panel, timer, g, media, small, blink, search, wide, .. } = self;
+        let App { st, panel, timer, g, media, small, blink, search, wide, update, .. } = self;
         let s = &small[&(w as u8)];
         let (lw, lh) = (s.area[2] as f32 / s.scale, s.area[3] as f32 / s.scale);
         let mut ui = Ui::new(g, if st.light { LIGHT } else { DARK }, inp, s.scale, lw - 0.01, lh - 0.01);
         let mut height = lh;
         match w {
             Win::Bar => bar(&mut ui, st, &info, *wide),
-            Win::Panel => height = crate::panels::panel(&mut ui, st, &info, panel, search, media, lh),
+            Win::Panel => height = crate::panels::panel(&mut ui, st, &info, panel, search, media, update, lh),
             Win::Timer => crate::panels::timer(&mut ui, timer, *blink),
             Win::Knob => knob(&mut ui),
             Win::Tip => crate::panels::tip(&mut ui, tip_text, lw),
@@ -461,6 +472,7 @@ impl App {
         self.host.place(Win::Overlay, s.area);
         self.set_screen(s);
         self.board.ui = self.ui_scale() / s.scale;
+        self.fit_gears();
         self.layout_knob();
         if self.win(Win::Timer).shown { let a = self.win(Win::Timer).area; self.place_timer([a[0], a[1]]); }
     }
@@ -583,6 +595,63 @@ impl App {
             }
         }
     }
+    // ---- Güncelleme ----
+
+    /// Ayarlar açılınca en çok saatte bir bakılır; `now` ise hemen.
+    fn check_update(&mut self, now: bool) {
+        let busy = matches!(self.update, Update::Checking | Update::Ready(_) | Update::Loading(_) | Update::Done(_));
+        if busy || (!now && self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(3600))) { return; }
+        self.update = Update::Checking;
+        // Testler sahte ekranda çalışır, internete çıkmaz.
+        if !cfg!(test) { self.background(|| Msg::Version(update::check())); }
+    }
+    /// Ayarlardaki sürüme basıldı: yeni sürüm varsa kurar, yoksa yeniden bakar.
+    pub fn version_clicked(&mut self) {
+        match self.update.clone() {
+            Update::Ready(r) => {
+                self.update = Update::Loading(r.clone());
+                if update::asks_password(&r) { self.open_panel(Panel::Closed, 0.); self.finish_note(); self.set_busy(true); }
+                let dir = self.dir.clone();
+                if !cfg!(test) { self.background(move || Msg::Updated(update::prepare(&r, &dir))); }
+            }
+            Update::Done(_) => self.ask_restart(),
+            Update::Loading(_) => {}
+            _ => { self.eager = true; self.check_update(true); }
+        }
+        self.repaint_all();
+    }
+    /// Yeniden başlatınca çizimler gideceği için önce sorulur.
+    fn ask_restart(&mut self) {
+        self.finish_note();
+        if !self.info().has_content { return self.restart(); }
+        self.unpark();
+        self.open_panel(Panel::AskUpdate, 200.);
+        self.show_panel();
+    }
+    pub fn restart(&mut self) {
+        if let Update::Done(l) = &self.update { self.after = Some(l.clone()); self.quit = true; }
+    }
+    pub fn version_found(&mut self, found: Result<Option<Release>, String>) {
+        let eager = std::mem::take(&mut self.eager);
+        if found.is_ok() { self.checked = Some(Instant::now()); }
+        self.update = match found { Ok(Some(r)) => Update::Ready(r), Ok(None) => Update::Current, Err(e) => Update::Failed(e) };
+        match &self.update {
+            Update::Ready(_) if eager => self.version_clicked(),
+            Update::Failed(e) if eager => { let e = e.clone(); self.toast(&e); }
+            Update::Current if eager => self.toast("En yeni sürümü kullanıyorsun"),
+            _ => {}
+        }
+        self.repaint_all();
+    }
+    pub fn update_ready(&mut self, done: Result<Launch, String>) {
+        if matches!(&self.update, Update::Loading(r) if update::asks_password(r)) { self.set_busy(false); }
+        match done {
+            Ok(l) => { self.update = Update::Done(l); self.ask_restart(); }
+            Err(e) => { self.toast(&e); self.update = Update::Failed(e); }
+        }
+        self.repaint_all();
+    }
+
     fn show_panel(&mut self) {
         if self.st.panel == Panel::Closed || self.win(Win::Panel).shown { return; }
         let k = self.small_scale([PANEL_W, 700.]);
@@ -689,6 +758,8 @@ impl App {
                 };
                 match done { Ok("") => {} Ok(s) => self.toast(s), Err(e) => self.toast(&e) }
             }
+            Msg::Version(found) => self.version_found(found),
+            Msg::Updated(done) => self.update_ready(done),
             Msg::Found(url, list) => self.found(url, list),
             Msg::Picture(want, data) => self.picture(want, data),
             Msg::Page(url, Err(_)) => { self.downloads -= 1; self.open_gifs(url, true); }
